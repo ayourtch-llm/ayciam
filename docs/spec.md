@@ -150,13 +150,16 @@ The async `run()` function executes the following:
 
       If all connection attempts fail, log a warning and skip to the next device.
    c. **Run `show version`** (once — output is reused for verification and metadata extraction). **Command timeout**: 30 seconds per command (`show version`, `show inventory`). If a command times out, log a warning, disconnect, and skip to the next device.
-   d. **Verify serial**: Parse the serial number from the `show version` output using `aycfggen::parse_show_version`. Check that `device.serial` matches. For stacks, `show version` reports the primary serial; verify that it matches `device.serial`. If not, log a warning, disconnect, and skip to the next device.
+   d. **Verify serial**: Parse the `show version` output using `aycfggen::parse_show_version`. If it returns `None` or the `serial_number` field is empty, log an error and skip the device. Check that `device.serial` matches the parsed serial. For stacks, `show version` reports the primary serial; verify that it matches `device.serial`. If not, log a warning, disconnect, and skip to the next device.
    e. **Extract metadata** — returns a `Vec<DeviceMetadata>` (one entry for standalone devices, multiple for stacks):
-      - **Serial and platform** from `show version`: Use `aycfggen::parse_show_version` (reuse the result from step 2d). This extracts the serial number (`System serial number` / `Processor board ID` line) and platform (`Model number` line).
-      - **Base MAC address** from `show version`: Parse the "Base ethernet MAC Address" line locally (aycfggen does not extract MACs). If absent, log a warning and skip the device; a base MAC is always required. The extraction is designed so per-SKU overrides can be introduced later.
-      - **Stack members** from `show version`: Parse the switch table at the bottom of `show version` output (columns: Switch, Ports, Model, Serial No., MAC address, Hw Ver., Sw Ver.). If the table has more than one row, this is a stack — each row yields a separate `DeviceMetadata` with the member's serial, MAC, and model. If the table has one row or is absent, treat as a standalone device using the primary serial and base MAC.
-      - **Inventory** from `show inventory`: Use `aycfggen::parse_show_inventory` which returns `Vec<InventoryItem>` with `name`, `pid`, `serial`, and `slot` fields. Items with a `slot` value are stack members (their PID becomes the `sku` for the corresponding `DeviceMetadata`). Items without a slot are modules — assigned to the preceding slotted item. If `show inventory` yields no parseable entries, log an error (including the device serial and raw output) and skip the device. Module MACs: `show inventory` does not include MAC addresses, so `mac_address` is always `None` for now.
-      - **Platform**: Use the `Model number` field from `aycfggen::parse_show_version` as-is (e.g., `WS-C3560-24TS`, `C9300-48P`). This is an advisory/experimental field — platform family normalization may be refined in a future iteration.
+      - **Primary serial and platform** from `show version`: Use `aycfggen::parse_show_version` (reuse the result from step 2d). This extracts the primary serial number only (`System serial number` / `Processor board ID` line) and platform (`Model number` line). Per-member serials and MACs for stacks come from the switch table (see below).
+      - **Base MAC address** from `show version` (standalone only): Parse the "Base ethernet MAC Address" line locally (aycfggen does not extract MACs). For standalone devices, if absent, log a warning and skip the device; a base MAC is always required. For stacks, per-member MACs come from the switch table instead. The extraction is designed so per-SKU overrides can be introduced later.
+      - **Stack members** from `show version`: Parse the switch table at the bottom of `show version` output (columns: Switch, Ports, Model, Serial No., MAC address, Hw Ver., Sw Ver.). If the table has more than one row, this is a stack — each row yields a separate `DeviceMetadata` with the member's serial, MAC (normalized), and model. If any stack member is missing a MAC in the switch table, log a warning and skip that member. If the table has one row or is absent, treat as a standalone device using the primary serial and base MAC.
+      - **Inventory** from `show inventory`: Use `aycfggen::parse_show_inventory` which returns `Vec<InventoryItem>` with `name`, `pid`, `serial`, and `slot` fields. If `show inventory` yields no parseable entries, log an error (including the device serial and raw output) and skip the device.
+        - **Standalone devices**: The first inventory item is the chassis (its PID becomes `sku`), regardless of its `slot` value. All remaining items are modules.
+        - **Stacks**: Inventory items are matched to `DeviceMetadata` entries by serial number (joining the inventory item's `serial` against the switch table member's serial). Items with a `slot` value that match a stack member provide the `sku` for that member. Items without a matching stack member serial are modules — assigned to the stack member whose slotted inventory item most recently preceded them.
+        - Module MACs: `show inventory` does not include MAC addresses, so `mac_address` is always `None` for now.
+      - **Platform**: Use the `Model number` field from `aycfggen::parse_show_version` as-is (e.g., `WS-C3560-24TS`, `C9300-48P`). This is an advisory/experimental field — platform family normalization may be refined in a future iteration. Note: `sku` (from `show inventory`) and `platform` (from `show version`) can legitimately differ on some platforms.
       - Radio MAC addresses: leave empty for now.
    f. **Ensure registered** — for each `DeviceMetadata` in the returned Vec:
       First, check the `AssetCache` for the serial (`lookup_by_serial`). If found, use the cached record and skip to step 2g for this member. Otherwise, call `ensure_registered` which, under advisory flock (with a 10-second timeout — if the flock cannot be acquired, log a warning and skip the device) on the inventory file descriptor itself (no separate lock file):
@@ -173,8 +176,10 @@ The async `run()` function executes the following:
 
 ## Error Handling
 
+- **Poll failure**: If `fetch_unknown` fails (network error, parse error), log a warning and sleep until the next poll cycle. Note: `aycallhome::load_devices_ordered` silently returns an empty map on errors — an empty result is not treated as fatal.
 - **Device unreachable**: Log warning, skip, move to next device. Will be retried on the next poll cycle.
 - **Serial mismatch**: Log warning, disconnect, skip. Will be retried on the next poll cycle.
+- **Unparseable `show version`**: If `parse_show_version` returns `None` or an empty serial, log an error, disconnect, and skip.
 - **Any other per-device error**: Log, skip, continue with next device.
 - **Inventory file or whitelist file errors**: These are fatal — the process should exit with an error.
 - **Flock timeout**: If the advisory flock on the inventory file cannot be acquired within 10 seconds, log a warning and skip the device. Will be retried on the next poll cycle.
@@ -193,7 +198,7 @@ pub async fn run(config: RunConfig) -> Result<()>;
 ```rust
 /// Fetch the unknown devices list via ayurl.
 /// Uses aycallhome::load_devices_ordered() internally, then collects
-/// the values into a Vec (deduplicating by serial via the IndexMap key).
+/// the values into a Vec (already deduplicated by serial via the IndexMap key).
 pub async fn fetch_unknown(url: &str) -> Result<Vec<aycallhome::Device>>;
 
 /// Connect to a device, verify its serial, and extract hardware metadata.

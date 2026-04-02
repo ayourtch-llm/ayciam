@@ -140,20 +140,21 @@ The async `run()` function executes the following:
       3. IPv4 SSH (port 22) — only if `last_ipv4` is Some
       4. IPv4 Telnet (port 23) — only if `last_ipv4` is Some
 
-      IPv6 addresses use bracket notation for ayclic (e.g., `[::1]:22`).
+      **Timeouts**: 10-second timeout per connection attempt. On connection error (not timeout), sleep 1 second before trying the next attempt.
 
       If all connection attempts fail, log a warning and skip to the next device.
-   c. **Verify serial**: Run `show version`, parse the serial number. If it does not match the expected serial from the unknown devices list, log a warning, disconnect, and skip to the next device.
-   d. **Extract metadata**:
-      - From `show version`: base MAC address ("Base ethernet MAC Address" line), serial number, platform (from the `cisco <model> ... processor` line, e.g., `cisco C9300-48P (ARM) processor` → platform `C9300-48P`). Base MAC parsing is implemented locally (not reused from aycfggen, which does not extract MACs). The extraction is designed so per-SKU overrides can be introduced later.
+   c. **Run `show version`** (once — output is reused for verification and metadata extraction).
+   d. **Verify serial**: Parse the serial number from the `show version` output. If it does not match `device.serial`, log a warning, disconnect, and skip to the next device.
+   e. **Extract metadata**:
+      - From `show version` output (already captured in step 2c): base MAC address ("Base ethernet MAC Address" line), serial number, platform (from the `cisco <model> ... processor` line, e.g., `cisco C9300-48P (ARM) processor` → platform `C9300-48P`). Base MAC parsing is implemented locally (not reused from aycfggen, which does not extract MACs). The extraction is designed so per-SKU overrides can be introduced later.
       - From `show inventory`: chassis PID (SKU), module PIDs, module serials, module MACs (if available).
       - Radio MAC addresses: leave empty for now.
-   e. **Ensure registered**: Call `ensure_registered` which, under flock on the inventory file:
+   f. **Ensure registered**: Call `ensure_registered` which, under flock on the inventory file:
       1. Checks if the serial already exists in the inventory. If so, returns the existing `AssetRecord`.
-      2. If not, generates the next `Sxxxx` asset tag (find max, increment, zero-pad to min 4 digits).
+      2. If not, generates the next `Sxxxx` asset tag (scanning only `S`-prefixed tags to find the max, increment, zero-pad to min 4 digits).
       3. Writes the new `AssetRecord` as a single JSON line via `O_APPEND`.
       4. Returns the new `AssetRecord`.
-   f. **Write serial to whitelist**: Open the serial whitelist file with `O_APPEND` and write the serial number on its own line (matching aycallhome's plain-text whitelist format: one serial per line).
+   g. **Write serial to whitelist**: Open the serial whitelist file with `O_APPEND` and write the serial number on its own line (matching aycallhome's plain-text whitelist format: one serial per line).
 3. **Sleep** for `poll_interval`.
 4. **Repeat** from step 1.
 
@@ -184,11 +185,9 @@ pub async fn fetch_unknown(url: &str) -> Result<Vec<aycallhome::Device>>;
 
 /// Connect to a device, verify its serial, and extract hardware metadata.
 /// Does NOT assign an asset tag or owner — returns raw DeviceMetadata.
-/// The expected serial is taken from `device.serial` (the `serial` field
-/// of the `aycallhome::Device` struct).
+/// The expected serial is read from `device.serial` internally.
 pub async fn discover_device(
     device: &aycallhome::Device,
-    expected_serial: &str,
     username: &str,
     password: &str,
 ) -> Result<DeviceMetadata>;

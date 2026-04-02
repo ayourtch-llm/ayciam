@@ -111,6 +111,7 @@ Options:
 ### RunConfig
 
 ```rust
+#[derive(Debug)]
 struct RunConfig {
     unknown_url: String,
     inventory_path: PathBuf,
@@ -124,8 +125,12 @@ struct RunConfig {
 
 ## Main Loop (`run()`)
 
-The async `run()` function executes the following loop:
+The async `run()` function executes the following:
 
+**Startup:**
+1. If the serial whitelist file does not exist, create it and write all serial numbers from the existing inventory file (one per line). This ensures that if the whitelist is lost or recreated, all previously inventoried devices are immediately marked as known to aycallhome.
+
+**Loop:**
 1. **Poll** the unknown devices list from `unknown_url` via ayurl. The response is a JSON array of `aycallhome::Device` objects (as written by `aycallhome::save_devices`).
 2. **For each unknown device** (processed sequentially):
    a. **Resolve IP**: Get the device's IP address from the unknown devices list (prefer IPv6, fall back to IPv4). Skip address families where the IP is `None`.
@@ -140,7 +145,7 @@ The async `run()` function executes the following loop:
       If all connection attempts fail, log a warning and skip to the next device.
    c. **Verify serial**: Run `show version`, parse the serial number. If it does not match the expected serial from the unknown devices list, log a warning, disconnect, and skip to the next device.
    d. **Extract metadata**:
-      - From `show version`: base MAC address ("Base ethernet MAC Address" line), serial number, platform. Base MAC parsing is implemented locally (not reused from aycfggen, which does not extract MACs). The extraction is designed so per-SKU overrides can be introduced later.
+      - From `show version`: base MAC address ("Base ethernet MAC Address" line), serial number, platform (from the `cisco <model> ... processor` line, e.g., `cisco C9300-48P (ARM) processor` → platform `C9300-48P`). Base MAC parsing is implemented locally (not reused from aycfggen, which does not extract MACs). The extraction is designed so per-SKU overrides can be introduced later.
       - From `show inventory`: chassis PID (SKU), module PIDs, module serials, module MACs (if available).
       - Radio MAC addresses: leave empty for now.
    e. **Ensure registered**: Call `ensure_registered` which, under flock on the inventory file:
@@ -179,6 +184,8 @@ pub async fn fetch_unknown(url: &str) -> Result<Vec<aycallhome::Device>>;
 
 /// Connect to a device, verify its serial, and extract hardware metadata.
 /// Does NOT assign an asset tag or owner — returns raw DeviceMetadata.
+/// The expected serial is taken from `device.serial` (the `serial` field
+/// of the `aycallhome::Device` struct).
 pub async fn discover_device(
     device: &aycallhome::Device,
     expected_serial: &str,
@@ -196,7 +203,12 @@ pub fn ensure_registered(
 ) -> Result<AssetRecord>;
 
 /// Append a serial number to the whitelist file (O_APPEND).
+/// Duplicates are acceptable — this is a simple append-only signal.
 pub fn register_serial(serial_file: &Path, serial: &str) -> Result<()>;
+
+/// Seed the whitelist file with all serial numbers from the inventory.
+/// Called at startup if the whitelist file does not exist.
+pub fn seed_whitelist(inventory_path: &Path, serial_file: &Path) -> Result<()>;
 
 /// Normalize a MAC address to uppercase with no delimiters.
 pub fn normalize_mac(mac: &str) -> String;

@@ -79,11 +79,12 @@ struct AssetCacheInner {
 ```
 
 **Behavior:**
-- `new()` eagerly loads the inventory file and builds indexes. If the file does not exist, the cache starts empty.
+- `new()` eagerly loads the inventory file and builds indexes. If the file does not exist, the cache starts empty. Malformed JSONL lines are skipped with a warning that includes the offending line content.
 - On any lookup, check the file's mtime. If the file's mtime is at least 1 second newer than the mtime recorded when the cache was last loaded, reload and rebuild indexes.
 - All MAC lookups normalize input (strip delimiters, uppercase) before searching.
 - No `&mut self` in any public method signature — safe for parallel use.
 - Lookups return cloned `AssetRecord` values.
+- Used by `run()` internally (to skip already-registered devices without taking a flock) and also available to external library consumers for ad-hoc lookups.
 
 ## MAC Address Normalization
 
@@ -130,7 +131,7 @@ struct RunConfig {
 The async `run()` function executes the following:
 
 **Startup:**
-1. If the serial whitelist file does not exist, create it and write all serial numbers from the existing inventory file (one per line). If the inventory file also does not exist, create an empty whitelist file. This ensures that if the whitelist is lost or recreated, all previously inventoried devices are immediately marked as known to aycallhome.
+1. Attempt to create the serial whitelist file using `O_CREAT | O_EXCL` (atomic create-if-absent). If created, write all serial numbers from the existing inventory file (one per line). If the inventory file also does not exist, leave the whitelist empty. If the file already exists (`EEXIST`), skip seeding. This ensures that if the whitelist is lost or recreated, all previously inventoried devices are immediately marked as known to aycallhome, and concurrent startups are safe.
 
 **Loop:**
 1. **Poll** the unknown devices list from `unknown_url` via ayurl. The response is a JSON array of `aycallhome::Device` objects (as written by `aycallhome::save_devices`).
@@ -148,11 +149,11 @@ The async `run()` function executes the following:
    c. **Run `show version`** (once — output is reused for verification and metadata extraction). **Command timeout**: 30 seconds per command (`show version`, `show inventory`). If a command times out, log a warning, disconnect, and skip to the next device.
    d. **Verify serial**: Parse the serial number from the `show version` output. If it does not match `device.serial`, log a warning, disconnect, and skip to the next device.
    e. **Extract metadata**:
-      - From `show version` output (already captured in step 2c): base MAC address ("Base ethernet MAC Address" line — if absent, log a warning and skip the device; a base MAC is always required), serial number, platform (from the `cisco <model> ... processor` line — extract the first token after `cisco`, then strip the variant suffix from the first hyphen-digit onward, e.g., `cisco C9300-48P (ARM) processor` → token `C9300-48P` → platform `C9300`). Base MAC parsing is implemented locally (not reused from aycfggen, which does not extract MACs). The extraction is designed so per-SKU overrides can be introduced later.
-      - From `show inventory`: chassis PID (SKU), module PIDs, module serials. Module MACs: `show inventory` does not include MAC addresses, so `mac_address` is always `None` for now.
+      - From `show version` output (already captured in step 2c): base MAC address ("Base ethernet MAC Address" line — if absent, log a warning and skip the device; a base MAC is always required), serial number, platform (from the `cisco <model> ... processor` line — extract the first token after `cisco`, then strip the variant suffix from the first hyphen-digit onward, e.g., `cisco C9300-48P (ARM) processor` → token `C9300-48P` → platform `C9300`; if no hyphen-digit is found, the entire token is used, e.g., `cisco ISR4331 (1RU) processor` → platform `ISR4331`). Base MAC parsing is implemented locally (not reused from aycfggen, which does not extract MACs). The extraction is designed so per-SKU overrides can be introduced later.
+      - From `show inventory`: the first entry is the chassis (its PID becomes `sku`); all subsequent entries are modules. If `show inventory` yields no parseable entries, log an error (including the device serial and raw output) and skip the device. Module MACs: `show inventory` does not include MAC addresses, so `mac_address` is always `None` for now.
       - Radio MAC addresses: leave empty for now.
-   f. **Ensure registered**: Call `ensure_registered` which, under advisory flock on the inventory file descriptor itself (no separate lock file):
-      1. Checks if the serial already exists in the inventory. If so, returns the existing `AssetRecord`.
+   f. **Ensure registered**: First, check the `AssetCache` for the serial (`lookup_by_serial`). If found, use the cached record and skip to step 2g. Otherwise, call `ensure_registered` which, under advisory flock on the inventory file descriptor itself (no separate lock file):
+      1. Reads the inventory file, skipping malformed JSONL lines with a warning (including the offending line content). Checks if the serial already exists (regardless of asset tag prefix — serial numbers are unique across all prefixes). If so, returns the existing `AssetRecord`.
       2. If not, generates the next `Sxxxx` asset tag (scanning only `S`-prefixed tags to find the max, increment, zero-pad to min 4 digits).
       3. Writes the new `AssetRecord` as a single JSON line via `O_APPEND` (within the flock-held critical section; `O_APPEND` is redundant but harmless as a defense-in-depth measure).
       4. Returns the new `AssetRecord`.
@@ -182,7 +183,8 @@ pub async fn run(config: RunConfig) -> Result<()>;
 
 ```rust
 /// Fetch the unknown devices list via ayurl.
-/// Returns a Vec by deserializing the JSON array from the ayurl source.
+/// Uses aycallhome::load_devices_ordered() internally, then collects
+/// the values into a Vec (deduplicating by serial via the IndexMap key).
 pub async fn fetch_unknown(url: &str) -> Result<Vec<aycallhome::Device>>;
 
 /// Connect to a device, verify its serial, and extract hardware metadata.
@@ -197,6 +199,8 @@ pub async fn discover_device(
 /// Idempotent registration: under flock, checks if serial exists in
 /// inventory; if not, generates next Sxxxx tag and appends the record.
 /// Returns the AssetRecord (existing or newly created).
+/// Sync (blocking) — called directly from the async run() loop without
+/// spawn_blocking, as the operation is brief even at ~20K records.
 pub fn ensure_registered(
     inventory_path: &Path,
     metadata: &DeviceMetadata,
@@ -205,6 +209,8 @@ pub fn ensure_registered(
 
 /// Add a serial number to the whitelist file if not already present.
 /// Reads the file first to check for duplicates, then appends via O_APPEND if needed.
+/// No flock needed — for serials that ayciam appends, ayciam is the sole appender.
+/// Other serial numbers in the file may be owned by other inventory tools.
 pub fn register_serial(serial_file: &Path, serial: &str) -> Result<()>;
 
 /// Seed the whitelist file with all serial numbers from the inventory.

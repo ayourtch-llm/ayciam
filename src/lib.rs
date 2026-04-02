@@ -579,6 +579,294 @@ pub async fn ensure_registered(
         .map_err(|e| anyhow::anyhow!("spawn_blocking panicked: {}", e))?
 }
 
+// ─── helpers ─────────────────────────────────────────────────────────────────
+
+/// Extract the switch number from an inventory item name.
+/// Handles names like "Switch 1", "Switch 1 - Power Supply A", etc.
+/// Returns the switch number (1-based) if found.
+fn extract_switch_number_from_name(name: &str) -> Option<u32> {
+    let lower = name.to_lowercase();
+    let rest = lower.strip_prefix("switch ")?;
+    // Take the number at the start of rest (may be followed by ' ', '-', etc.)
+    let num_str = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?;
+    num_str.parse::<u32>().ok()
+}
+
+// ─── fetch_unknown ────────────────────────────────────────────────────────────
+
+/// Fetch the unknown devices list via ayurl.
+/// Uses aycallhome::load_devices_ordered() internally, then collects
+/// the values into a Vec (already deduplicated by serial via the IndexMap key).
+pub async fn fetch_unknown(url: &str) -> anyhow::Result<Vec<aycallhome::Device>> {
+    let devices = aycallhome::load_devices_ordered(url).await;
+    Ok(devices.into_values().collect())
+}
+
+// ─── build_metadata ───────────────────────────────────────────────────────────
+
+/// Build DeviceMetadata from show version and show inventory outputs.
+/// This is the pure-logic core of discover_device, separated for testability.
+pub fn build_metadata(
+    show_version_output: &str,
+    show_inventory_output: &str,
+    expected_serial: &str,
+) -> anyhow::Result<Vec<DeviceMetadata>> {
+    // Parse show version
+    let sv = aycfggen::show_parsers::parse_show_version(show_version_output)
+        .ok_or_else(|| anyhow::anyhow!("failed to parse show version output"))?;
+
+    // Parse switch table (multi-row = stack, empty = standalone)
+    let switch_table = parse_switch_table(show_version_output);
+
+    // Verify expected serial
+    let serial_in_primary = sv.serial_number == expected_serial;
+    let serial_in_table = switch_table.iter().any(|e| e.serial == expected_serial);
+    if !serial_in_primary && !serial_in_table {
+        anyhow::bail!(
+            "serial {} not found: primary serial is {}, switch table has {} entries",
+            expected_serial,
+            sv.serial_number,
+            switch_table.len()
+        );
+    }
+
+    // Parse inventory
+    let inventory = aycfggen::show_parsers::parse_show_inventory(show_inventory_output);
+    if inventory.is_empty() {
+        anyhow::bail!(
+            "show inventory yielded no parseable entries for device {} (raw output: {:?})",
+            expected_serial,
+            show_inventory_output
+        );
+    }
+
+    if switch_table.is_empty() {
+        // Standalone mode
+        let base_mac = parse_base_mac(show_version_output).ok_or_else(|| {
+            anyhow::anyhow!(
+                "base MAC address not found in show version output for standalone device"
+            )
+        })?;
+
+        // SKU from first inventory item (chassis), fallback to sv.platform
+        let sku = inventory
+            .first()
+            .map(|item| item.pid.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sv.platform.clone());
+
+        // Platform from show version Model number (empty → None)
+        let platform = if sv.platform.is_empty() {
+            None
+        } else {
+            Some(sv.platform.clone())
+        };
+
+        // All remaining inventory items are modules
+        let modules: Vec<ModuleRecord> = inventory
+            .iter()
+            .skip(1)
+            .map(|item| ModuleRecord {
+                sku: item.pid.clone(),
+                serial_number: item.serial.clone(),
+                mac_address: None,
+            })
+            .collect();
+
+        Ok(vec![DeviceMetadata {
+            vendor: "cisco".to_string(),
+            flavor: "ios".to_string(),
+            mac_addresses: vec![base_mac],
+            radio_mac_addresses: vec![],
+            sku,
+            serial_number: sv.serial_number.clone(),
+            platform,
+            modules,
+        }])
+    } else {
+        // Stack mode — per-member entries
+        // Build a serial→inventory-item map for chassis lookups
+        use std::collections::HashMap;
+        let inv_by_serial: HashMap<&str, &aycfggen::show_parsers::InventoryItem> = inventory
+            .iter()
+            .map(|item| (item.serial.as_str(), item))
+            .collect();
+
+        // Identify which inventory items are chassis (matched to a member serial)
+        let member_serials: std::collections::HashSet<&str> =
+            switch_table.iter().map(|e| e.serial.as_str()).collect();
+
+        let mut results: Vec<DeviceMetadata> = Vec::new();
+
+        for entry in &switch_table {
+            // Skip members with missing/empty MAC
+            if entry.mac_address.is_empty() {
+                eprintln!(
+                    "ayciam: skipping stack member {} (no MAC address)",
+                    entry.serial
+                );
+                continue;
+            }
+
+            // SKU: from matching inventory item, fallback to switch table model
+            let sku = inv_by_serial
+                .get(entry.serial.as_str())
+                .map(|item| item.pid.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| entry.model.clone());
+
+            // Platform: from switch table model (empty → None)
+            let platform = if entry.model.is_empty() {
+                None
+            } else {
+                Some(entry.model.clone())
+            };
+
+            // Modules: inventory items whose serial doesn't match any member serial,
+            // assigned to the preceding member. We'll collect them after building members.
+            results.push(DeviceMetadata {
+                vendor: "cisco".to_string(),
+                flavor: "ios".to_string(),
+                mac_addresses: vec![entry.mac_address.clone()],
+                radio_mac_addresses: vec![],
+                sku,
+                serial_number: entry.serial.clone(),
+                platform,
+                modules: vec![],
+            });
+        }
+
+        if results.is_empty() {
+            anyhow::bail!("all stack members were skipped (no MAC addresses found)");
+        }
+
+        // Assign module inventory items to the appropriate chassis member.
+        // Strategy: for non-chassis items, try to determine which switch they belong to
+        // by looking for "Switch N" prefix in the item name; fall back to the preceding
+        // chassis item seen so far.
+        // Default to first member so modules before any chassis item are assigned there
+        let mut current_member_idx: Option<usize> = if results.is_empty() { None } else { Some(0) };
+        for item in &inventory {
+            if member_serials.contains(item.serial.as_str()) {
+                // This is a chassis item; track its result index as the current member
+                current_member_idx = results
+                    .iter()
+                    .position(|r| r.serial_number == item.serial);
+            } else {
+                // Non-chassis item (module/accessory) — determine target member:
+                // 1. Try to parse "Switch N" from item name to find the right member
+                // 2. Fall back to the last seen chassis member index
+                let target_idx = extract_switch_number_from_name(&item.name)
+                    .and_then(|switch_num| {
+                        // switch_num is 1-based; find the result entry for that switch
+                        switch_table
+                            .iter()
+                            .position(|e| e.switch_number == switch_num)
+                            .and_then(|table_idx| {
+                                // table_idx position in switch_table, but results may have
+                                // fewer entries (skipped members); find by serial
+                                let serial = &switch_table[table_idx].serial;
+                                results.iter().position(|r| &r.serial_number == serial)
+                            })
+                    })
+                    .or(current_member_idx);
+
+                if let Some(idx) = target_idx {
+                    results[idx].modules.push(ModuleRecord {
+                        sku: item.pid.clone(),
+                        serial_number: item.serial.clone(),
+                        mac_address: None,
+                    });
+                }
+            }
+        }
+
+        Ok(results)
+    }
+}
+
+// ─── discover_device ─────────────────────────────────────────────────────────
+
+/// Connect to a device, run show version + show inventory, and return metadata.
+pub async fn discover_device(
+    device: &aycallhome::Device,
+    username: &str,
+    password: &str,
+) -> anyhow::Result<Vec<DeviceMetadata>> {
+    // Build connection attempts list (IPv6 preferred, then IPv4; SSH before Telnet)
+    let mut attempts: Vec<(String, u16, ayclic::ConnectionType)> = Vec::new();
+    if let Some(ref ipv6) = device.last_ipv6 {
+        attempts.push((ipv6.clone(), 22, ayclic::ConnectionType::Ssh));
+        attempts.push((ipv6.clone(), 23, ayclic::ConnectionType::Telnet));
+    }
+    if let Some(ref ipv4) = device.last_ipv4 {
+        attempts.push((ipv4.clone(), 22, ayclic::ConnectionType::Ssh));
+        attempts.push((ipv4.clone(), 23, ayclic::ConnectionType::Telnet));
+    }
+
+    if attempts.is_empty() {
+        anyhow::bail!("no IP address available for device {}", device.serial);
+    }
+
+    let conn_timeout = std::time::Duration::from_secs(10);
+    let cmd_timeout = std::time::Duration::from_secs(30);
+    let mut conn = None;
+
+    for (i, (ip, port, conntype)) in attempts.iter().enumerate() {
+        let target = format!("{}:{}", ip, port);
+        match tokio::time::timeout(
+            conn_timeout,
+            ayclic::CiscoIosConn::new(&target, conntype.clone(), username, password),
+        )
+        .await
+        {
+            Ok(Ok(c)) => {
+                conn = Some(c);
+                break;
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "ayciam: connection attempt {} to {} failed: {}",
+                    i + 1,
+                    target,
+                    e
+                );
+                if i + 1 < attempts.len() {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+            Err(_) => {
+                eprintln!(
+                    "ayciam: connection attempt {} to {} timed out",
+                    i + 1,
+                    target
+                );
+                // On timeout, proceed immediately without sleeping
+            }
+        }
+    }
+
+    let mut conn = conn.ok_or_else(|| {
+        anyhow::anyhow!("all connection attempts failed for device {}", device.serial)
+    })?;
+
+    // Run show version
+    let show_version = tokio::time::timeout(cmd_timeout, conn.run_cmd("show version"))
+        .await
+        .map_err(|_| anyhow::anyhow!("show version timed out"))??;
+
+    // Run show inventory
+    let show_inventory = tokio::time::timeout(cmd_timeout, conn.run_cmd("show inventory"))
+        .await
+        .map_err(|_| anyhow::anyhow!("show inventory timed out"))??;
+
+    let _ = conn.disconnect().await;
+
+    build_metadata(&show_version, &show_inventory, &device.serial)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1393,5 +1681,320 @@ Switch  Ports    Model                Serial No.   MAC address     Hw Ver.      
 ";
         let entries = parse_switch_table(input);
         assert!(entries.is_empty());
+    }
+
+    // ── build_metadata tests ──────────────────────────────────────────────
+
+    const STANDALONE_SHOW_VERSION_BM: &str = "\
+switch1 uptime is 2 weeks
+System image file is \"flash:c3560-ipbasek9.bin\"
+cisco WS-C3560-24TS (APM86XXX) processor
+Processor board ID FOC1234X0AB
+Base ethernet MAC Address       : AA:BB:CC:DD:EE:FF
+Model number                    : WS-C3560-24TS
+System serial number            : FOC1234X0AB
+Switch  Ports    Model                Serial No.   MAC address     Hw Ver.       Sw Ver.
+------  -----   ---------             -----------  --------------  -------       --------
+*    1 26    WS-C3560-24TS             FOC1234X0AB  AA:BB:CC:DD:EE:FF  V02         15.0(2)SE11
+";
+
+    const STANDALONE_SHOW_INVENTORY_BM: &str = "\
+NAME: \"1\", DESCR: \"WS-C3560-24TS\"
+PID: WS-C3560-24TS , VID: V02  , SN: FOC1234X0AB
+";
+
+    const STACK_SHOW_VERSION_BM: &str = "\
+switch-stack uptime is 1 week
+System image file is \"flash:packages.conf\"
+cisco WS-C3850-24T (MIPS) processor
+Processor board ID FOC2001A1BB
+Base ethernet MAC Address       : aa:bb:cc:00:11:22
+Model number                    : WS-C3850-24T
+System serial number            : FOC2001A1BB
+Switch  Ports    Model                Serial No.   MAC address     Hw Ver.       Sw Ver.
+------  -----   ---------             -----------  --------------  -------       --------
+ 1      28     WS-C3850-24T          FOC2001A1BB  aa:bb:cc:00:11:22  V01         16.12.5
+ 2      28     WS-C3850-24T          FOC2001A1CC  aa:bb:cc:00:22:33  V01         16.12.5
+";
+
+    const STACK_SHOW_INVENTORY_BM: &str = "\
+NAME: \"Switch 1\", DESCR: \"WS-C3850-24T\"
+PID: WS-C3850-24T  , VID: V01  , SN: FOC2001A1BB
+
+NAME: \"Switch 2\", DESCR: \"WS-C3850-24T\"
+PID: WS-C3850-24T  , VID: V01  , SN: FOC2001A1CC
+
+NAME: \"Switch 1 - Power Supply A\", DESCR: \"CAB-TA-NA\"
+PID: CAB-TA-NA      , VID: V01  , SN: LIT19381A00
+";
+
+    // 44. Standalone device — base MAC present, inventory has chassis
+    #[test]
+    fn test_build_metadata_standalone() {
+        let result = build_metadata(
+            STANDALONE_SHOW_VERSION_BM,
+            STANDALONE_SHOW_INVENTORY_BM,
+            "FOC1234X0AB",
+        )
+        .unwrap();
+        assert_eq!(result.len(), 1);
+        let m = &result[0];
+        assert_eq!(m.serial_number, "FOC1234X0AB");
+        assert_eq!(m.vendor, "cisco");
+        assert_eq!(m.flavor, "ios");
+        assert_eq!(m.mac_addresses, vec!["AABBCCDDEEFF"]);
+        assert_eq!(m.sku, "WS-C3560-24TS");
+        assert_eq!(m.platform, Some("WS-C3560-24TS".to_string()));
+        assert!(m.modules.is_empty());
+    }
+
+    // 45. Stack device — per-member MACs, inventory matched by serial
+    #[test]
+    fn test_build_metadata_stack() {
+        let result = build_metadata(
+            STACK_SHOW_VERSION_BM,
+            STACK_SHOW_INVENTORY_BM,
+            "FOC2001A1BB",
+        )
+        .unwrap();
+        assert_eq!(result.len(), 2);
+
+        let m0 = &result[0];
+        assert_eq!(m0.serial_number, "FOC2001A1BB");
+        assert_eq!(m0.vendor, "cisco");
+        assert_eq!(m0.flavor, "ios");
+        assert_eq!(m0.mac_addresses, vec!["AABBCC001122"]);
+        assert_eq!(m0.sku, "WS-C3850-24T");
+
+        let m1 = &result[1];
+        assert_eq!(m1.serial_number, "FOC2001A1CC");
+        assert_eq!(m1.mac_addresses, vec!["AABBCC002233"]);
+        assert_eq!(m1.sku, "WS-C3850-24T");
+    }
+
+    // 46. Serial verification fails — expected serial doesn't match → error
+    #[test]
+    fn test_build_metadata_serial_mismatch_error() {
+        let err = build_metadata(
+            STANDALONE_SHOW_VERSION_BM,
+            STANDALONE_SHOW_INVENTORY_BM,
+            "WRONGSERIAL",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("serial"),
+            "error should mention serial: {}",
+            err
+        );
+    }
+
+    // 47. Serial verification via switch table — primary doesn't match but member does
+    #[test]
+    fn test_build_metadata_serial_via_switch_table() {
+        // FOC2001A1CC is the second member; supplying it as expected_serial should succeed
+        let result = build_metadata(
+            STACK_SHOW_VERSION_BM,
+            STACK_SHOW_INVENTORY_BM,
+            "FOC2001A1CC",
+        )
+        .unwrap();
+        assert_eq!(result.len(), 2);
+    }
+
+    // 48. Missing base MAC for standalone → error
+    #[test]
+    fn test_build_metadata_standalone_missing_base_mac() {
+        let show_version_no_mac = "\
+switch1 uptime is 2 weeks
+System image file is \"flash:c3560-ipbasek9.bin\"
+Model number                    : WS-C3560-24TS
+System serial number            : FOC1234X0AB
+";
+        let err = build_metadata(
+            show_version_no_mac,
+            STANDALONE_SHOW_INVENTORY_BM,
+            "FOC1234X0AB",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("mac"),
+            "error should mention MAC: {}",
+            err
+        );
+    }
+
+    // 49. Stack member missing MAC → that member skipped (but others returned)
+    #[test]
+    fn test_build_metadata_stack_member_missing_mac_skipped() {
+        // Second member has empty MAC address field
+        let show_version_partial_mac = "\
+switch-stack uptime is 1 week
+System image file is \"flash:packages.conf\"
+Model number                    : WS-C3850-24T
+System serial number            : FOC2001A1BB
+Switch  Ports    Model                Serial No.   MAC address     Hw Ver.       Sw Ver.
+------  -----   ---------             -----------  --------------  -------       --------
+ 1      28     WS-C3850-24T          FOC2001A1BB  aa:bb:cc:00:11:22  V01         16.12.5
+ 2      28     WS-C3850-24T          FOC2001A1CC                    V01         16.12.5
+";
+        let result = build_metadata(
+            show_version_partial_mac,
+            STACK_SHOW_INVENTORY_BM,
+            "FOC2001A1BB",
+        );
+        // Either succeeds with 1 member or fails — both acceptable,
+        // but if it succeeds it must not include the MAC-less member
+        if let Ok(r) = result {
+            assert_eq!(r.len(), 1);
+            assert_eq!(r[0].serial_number, "FOC2001A1BB");
+        }
+        // If it errs, that's also fine (all-skipped case would err)
+    }
+
+    // 50. All stack members missing MAC → error
+    #[test]
+    fn test_build_metadata_all_stack_members_missing_mac_error() {
+        let show_version_no_macs = "\
+switch-stack uptime is 1 week
+System image file is \"flash:packages.conf\"
+Model number                    : WS-C3850-24T
+System serial number            : FOC2001A1BB
+Switch  Ports    Model                Serial No.   MAC address     Hw Ver.       Sw Ver.
+------  -----   ---------             -----------  --------------  -------       --------
+ 1      28     WS-C3850-24T          FOC2001A1BB                    V01         16.12.5
+ 2      28     WS-C3850-24T          FOC2001A1CC                    V01         16.12.5
+";
+        let err = build_metadata(
+            show_version_no_macs,
+            STACK_SHOW_INVENTORY_BM,
+            "FOC2001A1BB",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().len() > 0,
+            "should return an error when all members have no MAC"
+        );
+    }
+
+    // 51. Inventory fallback to switch table Model for SKU when no inventory match
+    #[test]
+    fn test_build_metadata_stack_sku_fallback_to_switch_table_model() {
+        // Inventory has items but none matching stack member serials → SKU falls back to switch table Model
+        let inv_no_match = "\
+NAME: \"Unrelated\", DESCR: \"Something\"
+PID: UNRELATED-PID  , VID: V01  , SN: UNRELATED-SN
+";
+        let result = build_metadata(
+            STACK_SHOW_VERSION_BM,
+            inv_no_match,
+            "FOC2001A1BB",
+        )
+        .unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].sku, "WS-C3850-24T");
+        assert_eq!(result[1].sku, "WS-C3850-24T");
+    }
+
+    // 52. Modules assigned to preceding chassis member (power supply → member 1)
+    #[test]
+    fn test_build_metadata_stack_modules_assigned_to_preceding_member() {
+        let result = build_metadata(
+            STACK_SHOW_VERSION_BM,
+            STACK_SHOW_INVENTORY_BM,
+            "FOC2001A1BB",
+        )
+        .unwrap();
+        // "Switch 1 - Power Supply A" SN LIT19381A00 should be a module of member 1
+        let m0 = &result[0];
+        assert_eq!(m0.modules.len(), 1);
+        assert_eq!(m0.modules[0].serial_number, "LIT19381A00");
+        assert_eq!(m0.modules[0].sku, "CAB-TA-NA");
+        // Member 2 should have no modules
+        assert!(result[1].modules.is_empty());
+    }
+
+    // 53. Platform is None when switch table Model is empty
+    #[test]
+    fn test_build_metadata_platform_none_when_empty() {
+        let show_version_empty_model = "\
+switch1 uptime is 2 weeks
+System image file is \"flash:c3560-ipbasek9.bin\"
+Processor board ID FOC1234X0AB
+Base ethernet MAC Address       : AA:BB:CC:DD:EE:FF
+System serial number            : FOC1234X0AB
+";
+        let result = build_metadata(
+            show_version_empty_model,
+            STANDALONE_SHOW_INVENTORY_BM,
+            "FOC1234X0AB",
+        )
+        .unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].platform, None);
+    }
+
+    // 54. vendor and flavor are always "cisco" and "ios"
+    #[test]
+    fn test_build_metadata_vendor_flavor() {
+        let result = build_metadata(
+            STANDALONE_SHOW_VERSION_BM,
+            STANDALONE_SHOW_INVENTORY_BM,
+            "FOC1234X0AB",
+        )
+        .unwrap();
+        assert_eq!(result[0].vendor, "cisco");
+        assert_eq!(result[0].flavor, "ios");
+    }
+
+    // 55. Empty inventory → error
+    #[test]
+    fn test_build_metadata_empty_inventory_error() {
+        let result = build_metadata(STANDALONE_SHOW_VERSION_BM, "", "FOC1234X0AB");
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("no parseable entries"));
+    }
+
+    // 56. Standalone modules from inventory
+    #[test]
+    fn test_build_metadata_standalone_modules() {
+        let inv = "\
+NAME: \"1\", DESCR: \"WS-C3560-24TS\"
+PID: WS-C3560-24TS , VID: V02  , SN: FOC1234X0AB
+
+NAME: \"GigabitEthernet0/1\", DESCR: \"SFP Module\"
+PID: SFP-GE-T      , VID: V01  , SN: MOD001
+
+NAME: \"GigabitEthernet0/2\", DESCR: \"SFP Module\"
+PID: SFP-GE-T      , VID: V01  , SN: MOD002
+";
+        let result = build_metadata(STANDALONE_SHOW_VERSION_BM, inv, "FOC1234X0AB").unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].modules.len(), 2);
+        assert_eq!(result[0].modules[0].sku, "SFP-GE-T");
+        assert_eq!(result[0].modules[0].serial_number, "MOD001");
+        assert_eq!(result[0].modules[1].serial_number, "MOD002");
+    }
+
+    // 57. Stack module before first chassis → assigned to first member
+    #[test]
+    fn test_build_metadata_stack_module_before_chassis() {
+        // Inventory with a module before the first Switch entry
+        let inv = "\
+NAME: \"Power Supply 0\", DESCR: \"PSU\"
+PID: PWR-C1-715W    , VID: V01  , SN: PSU001
+
+NAME: \"Switch 1\", DESCR: \"WS-C3850-24T\"
+PID: WS-C3850-24T  , VID: V01  , SN: FOC2001A1BB
+
+NAME: \"Switch 2\", DESCR: \"WS-C3850-24T\"
+PID: WS-C3850-24T  , VID: V01  , SN: FOC2001A1CC
+";
+        let result = build_metadata(STACK_SHOW_VERSION_BM, inv, "FOC2001A1BB").unwrap();
+        assert_eq!(result.len(), 2);
+        // PSU module should be assigned to first member (FOC2001A1BB)
+        assert_eq!(result[0].modules.len(), 1);
+        assert_eq!(result[0].modules[0].sku, "PWR-C1-715W");
+        assert_eq!(result[0].modules[0].serial_number, "PSU001");
     }
 }

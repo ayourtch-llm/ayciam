@@ -1,3 +1,4 @@
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -342,6 +343,133 @@ pub fn seed_whitelist(inventory_path: &Path, serial_file: &Path) -> anyhow::Resu
         writeln!(file, "{}", serial)?;
     }
     Ok(())
+}
+
+/// Inner synchronous function that does all the flock + JSONL work for
+/// `ensure_registered`. Runs inside `spawn_blocking`.
+fn ensure_registered_inner(
+    inventory_path: &Path,
+    metadata: &DeviceMetadata,
+    owner: &str,
+) -> anyhow::Result<AssetRecord> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    // Open (or create) the inventory file so we can flock on the fd.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .append(true)
+        .create(true)
+        .open(inventory_path)?;
+
+    // Acquire exclusive advisory flock with a 10-second polling timeout.
+    let timeout = std::time::Duration::from_secs(10);
+    let poll_interval = std::time::Duration::from_millis(50);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    anyhow::bail!("ensure_registered: timed out waiting for flock on {:?}", inventory_path);
+                }
+                std::thread::sleep(poll_interval);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    // Read JSONL from the locked fd, skipping malformed lines with a warning.
+    file.seek(SeekFrom::Start(0))?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    let mut records: Vec<AssetRecord> = Vec::new();
+    for (lineno, line) in contents.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<AssetRecord>(line) {
+            Ok(record) => records.push(record),
+            Err(e) => {
+                eprintln!(
+                    "ayciam: ensure_registered: skipping malformed JSONL line {} ({:?}): {}",
+                    lineno + 1,
+                    line,
+                    e
+                );
+            }
+        }
+    }
+
+    // If serial already exists, return the existing record (idempotent).
+    if let Some(existing) = records
+        .iter()
+        .find(|r| r.serial_number == metadata.serial_number)
+        .cloned()
+    {
+        // flock released on drop
+        return Ok(existing);
+    }
+
+    // Generate the next S-prefixed asset tag.
+    let max_s: u64 = records
+        .iter()
+        .filter_map(|r| {
+            r.asset_tag
+                .strip_prefix('S')
+                .filter(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+                .and_then(|rest| rest.parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0);
+    let next = max_s + 1;
+    let asset_tag = if next < 10_000 {
+        format!("S{:04}", next)
+    } else {
+        format!("S{}", next)
+    };
+
+    // Build new record.
+    let registered_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let new_record = AssetRecord {
+        asset_tag,
+        vendor: metadata.vendor.clone(),
+        flavor: metadata.flavor.clone(),
+        mac_addresses: metadata.mac_addresses.clone(),
+        radio_mac_addresses: metadata.radio_mac_addresses.clone(),
+        sku: metadata.sku.clone(),
+        serial_number: metadata.serial_number.clone(),
+        platform: metadata.platform.clone(),
+        owner: owner.to_string(),
+        registered_at,
+        modules: metadata.modules.clone(),
+    };
+
+    // Append via the locked fd (opened with .append(true)).
+    let line = serde_json::to_string(&new_record)?;
+    writeln!(file, "{}", line)?;
+
+    // flock released on drop
+    Ok(new_record)
+}
+
+/// Idempotent registration: under flock (with 10-second timeout), checks
+/// if serial exists in inventory; if not, generates next Sxxxx tag and
+/// appends the record. Returns the AssetRecord (existing or newly created).
+/// Uses spawn_blocking internally to avoid blocking the async runtime
+/// during the flock wait (up to 10s) and file I/O.
+pub async fn ensure_registered(
+    inventory_path: &Path,
+    metadata: &DeviceMetadata,
+    owner: &str,
+) -> anyhow::Result<AssetRecord> {
+    let path = inventory_path.to_owned();
+    let meta = metadata.clone();
+    let owner = owner.to_string();
+    tokio::task::spawn_blocking(move || ensure_registered_inner(&path, &meta, &owner))
+        .await
+        .map_err(|e| anyhow::anyhow!("spawn_blocking panicked: {}", e))?
 }
 
 #[cfg(test)]
@@ -704,6 +832,216 @@ mod tests {
         let contents = std::fs::read_to_string(&serial_file).unwrap();
         let count = contents.lines().filter(|l| *l == "SN-EXISTS").count();
         assert_eq!(count, 1, "serial should not be duplicated despite comments/blanks");
+    }
+
+    // ── ensure_registered tests ───────────────────────────────────────────
+
+    fn sample_metadata(serial: &str, mac: &str) -> DeviceMetadata {
+        DeviceMetadata {
+            vendor: "cisco".to_string(),
+            flavor: "ios".to_string(),
+            mac_addresses: vec![mac.to_string()],
+            radio_mac_addresses: vec![],
+            sku: "C9300-48P".to_string(),
+            serial_number: serial.to_string(),
+            platform: Some("C9300-48P".to_string()),
+            modules: vec![],
+        }
+    }
+
+    // 21. New registration on empty file → creates file with one record, returns S0001
+    #[tokio::test]
+    async fn test_ensure_registered_empty_file() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("inventory.jsonl");
+        // Create empty file
+        std::fs::write(&inv, "").unwrap();
+
+        let meta = sample_metadata("SN-NEW-001", "AA:BB:CC:DD:EE:01");
+        let rec = ensure_registered(&inv, &meta, "ops").await.unwrap();
+
+        assert_eq!(rec.asset_tag, "S0001");
+        assert_eq!(rec.serial_number, "SN-NEW-001");
+        assert_eq!(rec.owner, "ops");
+
+        // Verify file was written
+        let contents = std::fs::read_to_string(&inv).unwrap();
+        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 1);
+        let stored: AssetRecord = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(stored.asset_tag, "S0001");
+        assert_eq!(stored.serial_number, "SN-NEW-001");
+    }
+
+    // 22. New registration on existing file → appends, gets next tag (S0002)
+    #[tokio::test]
+    async fn test_ensure_registered_appends_next_tag() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("inventory.jsonl");
+        let existing = sample_record("S0001", "SN-EXISTING", "AA:BB:CC:DD:EE:01");
+        write_records(&inv, &[existing]);
+
+        let meta = sample_metadata("SN-NEW-002", "AA:BB:CC:DD:EE:02");
+        let rec = ensure_registered(&inv, &meta, "ops").await.unwrap();
+
+        assert_eq!(rec.asset_tag, "S0002");
+        assert_eq!(rec.serial_number, "SN-NEW-002");
+
+        let contents = std::fs::read_to_string(&inv).unwrap();
+        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 2);
+    }
+
+    // 23. Idempotent — serial already exists → returns existing record, doesn't append
+    #[tokio::test]
+    async fn test_ensure_registered_idempotent() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("inventory.jsonl");
+        let existing = sample_record("S0001", "SN-DUP", "AA:BB:CC:DD:EE:01");
+        write_records(&inv, &[existing.clone()]);
+
+        let meta = sample_metadata("SN-DUP", "AA:BB:CC:DD:EE:01");
+        let rec = ensure_registered(&inv, &meta, "ops").await.unwrap();
+
+        assert_eq!(rec.asset_tag, "S0001");
+        assert_eq!(rec.serial_number, "SN-DUP");
+
+        // File should still have exactly one record
+        let contents = std::fs::read_to_string(&inv).unwrap();
+        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 1, "should not append when serial already exists");
+    }
+
+    // 24. Tag generation skips non-S prefixes → file has M0001, S0003 → next is S0004
+    #[tokio::test]
+    async fn test_ensure_registered_skips_non_s_prefixes() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("inventory.jsonl");
+        let rec_m = sample_record("M0001", "SN-MANUAL", "AA:BB:CC:DD:EE:01");
+        let rec_s = sample_record("S0003", "SN-S0003", "AA:BB:CC:DD:EE:02");
+        write_records(&inv, &[rec_m, rec_s]);
+
+        let meta = sample_metadata("SN-NEXT", "AA:BB:CC:DD:EE:03");
+        let rec = ensure_registered(&inv, &meta, "ops").await.unwrap();
+
+        assert_eq!(rec.asset_tag, "S0004");
+    }
+
+    // 25. Tag generation handles rollover past 4 digits: S9999 → S10000
+    #[tokio::test]
+    async fn test_ensure_registered_rollover_past_4_digits() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("inventory.jsonl");
+        let rec = sample_record("S9999", "SN-LAST4", "AA:BB:CC:DD:EE:01");
+        write_records(&inv, &[rec]);
+
+        let meta = sample_metadata("SN-ROLL", "AA:BB:CC:DD:EE:02");
+        let result = ensure_registered(&inv, &meta, "ops").await.unwrap();
+
+        assert_eq!(result.asset_tag, "S10000");
+    }
+
+    // 26. Malformed lines skipped during serial check → bad line + good line, new serial appends correctly
+    #[tokio::test]
+    async fn test_ensure_registered_skips_malformed_lines() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("inventory.jsonl");
+        let good = sample_record("S0005", "SN-GOOD", "AA:BB:CC:DD:EE:01");
+        let good_json = serde_json::to_string(&good).unwrap();
+        std::fs::write(&inv, format!("{{not valid json}}\n{}\n", good_json)).unwrap();
+
+        let meta = sample_metadata("SN-AFTER-BAD", "AA:BB:CC:DD:EE:02");
+        let rec = ensure_registered(&inv, &meta, "ops").await.unwrap();
+
+        assert_eq!(rec.asset_tag, "S0006");
+        assert_eq!(rec.serial_number, "SN-AFTER-BAD");
+
+        let contents = std::fs::read_to_string(&inv).unwrap();
+        let valid_lines: Vec<AssetRecord> = contents
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(valid_lines.len(), 2);
+    }
+
+    // 27. Inventory file doesn't exist → creates it with first record
+    #[tokio::test]
+    async fn test_ensure_registered_creates_file_if_missing() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("new_inventory.jsonl");
+        // File does NOT exist
+
+        let meta = sample_metadata("SN-FIRST", "AA:BB:CC:DD:EE:01");
+        let rec = ensure_registered(&inv, &meta, "team").await.unwrap();
+
+        assert_eq!(rec.asset_tag, "S0001");
+        assert_eq!(rec.serial_number, "SN-FIRST");
+        assert_eq!(rec.owner, "team");
+
+        assert!(inv.exists(), "inventory file should have been created");
+        let contents = std::fs::read_to_string(&inv).unwrap();
+        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 1);
+    }
+
+    // 28. Cross-prefix idempotency: serial exists with M-prefix, not re-registered
+    #[tokio::test]
+    async fn test_ensure_registered_cross_prefix_idempotent() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("inventory.jsonl");
+
+        // Write a record with M-prefix but same serial
+        let mut rec = sample_record("M0001", "SN-CROSS", "AABBCCDDEEFF");
+        rec.owner = "other-team".to_string();
+        write_records(&inv, &[rec.clone()]);
+
+        let meta = sample_metadata("SN-CROSS", "AABBCCDDEEFF");
+        let result = ensure_registered(&inv, &meta, "my-team").await.unwrap();
+
+        // Should return the existing M-prefixed record, not create a new S-prefixed one
+        assert_eq!(result.asset_tag, "M0001");
+        assert_eq!(result.owner, "other-team");
+
+        // File should still have only one record
+        let contents = std::fs::read_to_string(&inv).unwrap();
+        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 1);
+    }
+
+    // 29. Modules are carried through from DeviceMetadata to AssetRecord
+    #[tokio::test]
+    async fn test_ensure_registered_carries_modules() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("inventory.jsonl");
+
+        let mut meta = sample_metadata("SN-MOD", "AABBCCDDEEFF");
+        meta.modules = vec![ModuleRecord {
+            sku: "C9300-NM-8X".to_string(),
+            serial_number: "FCW2345G0CD".to_string(),
+            mac_address: None,
+        }];
+
+        let rec = ensure_registered(&inv, &meta, "ops").await.unwrap();
+        assert_eq!(rec.modules.len(), 1);
+        assert_eq!(rec.modules[0].sku, "C9300-NM-8X");
+        assert_eq!(rec.modules[0].serial_number, "FCW2345G0CD");
+    }
+
+    // 30. Timestamp is valid ISO 8601 UTC
+    #[tokio::test]
+    async fn test_ensure_registered_timestamp_format() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("inventory.jsonl");
+
+        let meta = sample_metadata("SN-TIME", "AABBCCDDEEFF");
+        let rec = ensure_registered(&inv, &meta, "ops").await.unwrap();
+
+        // Should end with Z and be parseable
+        assert!(rec.registered_at.ends_with('Z'), "timestamp should be UTC with Z suffix");
+        assert!(rec.registered_at.contains('T'), "timestamp should have T separator");
+        // Verify it parses as valid RFC 3339
+        chrono::DateTime::parse_from_rfc3339(&rec.registered_at)
+            .expect("registered_at should be valid RFC 3339");
     }
 
     // ── seed_whitelist tests ──────────────────────────────────────────────

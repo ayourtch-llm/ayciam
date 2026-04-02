@@ -18,6 +18,8 @@ Intermediate struct returned by device discovery (before asset tag assignment). 
 ```rust
 #[derive(Clone, Debug)]
 struct DeviceMetadata {
+    vendor: String,                    // Always "cisco" for this tool
+    flavor: String,                    // Always "ios" for this tool
     mac_addresses: Vec<String>,       // Normalized: uppercase, no delimiters
     radio_mac_addresses: Vec<String>,  // Normalized; empty for now
     sku: String,                       // Chassis PID
@@ -35,6 +37,8 @@ Full inventory record, written to the JSONL file.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct AssetRecord {
     asset_tag: String,
+    vendor: String,                    // Always "cisco" for this tool
+    flavor: String,                    // Always "ios" for this tool
     mac_addresses: Vec<String>,       // Normalized: uppercase, no delimiters
     radio_mac_addresses: Vec<String>,  // Normalized; empty for now
     sku: String,                       // Chassis PID
@@ -229,6 +233,8 @@ pub async fn ensure_registered(
 /// Other serial numbers in the file may be owned by other inventory tools.
 /// TOCTOU race with concurrent non-ayciam writers is accepted — duplicate
 /// lines are tolerable (consumers parse into a set).
+/// Sync — no flock wait, just a quick file read + conditional append;
+/// cheap enough to call directly from async context without spawn_blocking.
 pub fn register_serial(serial_file: &Path, serial: &str) -> Result<()>;
 
 /// Seed the whitelist file with all serial numbers from the inventory.
@@ -259,7 +265,7 @@ impl AssetCache {
 One JSON object per line. Shared across multiple processes/tools — different asset tag prefixes coexist. ayciam owns the `Sxxxx` prefix.
 
 ```json
-{"asset_tag":"S0001","mac_addresses":["AABBCCDDEEFF"],"radio_mac_addresses":[],"sku":"C9300-48P","serial_number":"FCW2345G0AB","platform":"C9300-48P","owner":"Default owner","registered_at":"2026-04-02T14:30:00Z","modules":[{"sku":"C9300-NM-8X","serial_number":"FCW2345G0CD","mac_address":null}]}
+{"asset_tag":"S0001","vendor":"cisco","flavor":"ios","mac_addresses":["AABBCCDDEEFF"],"radio_mac_addresses":[],"sku":"C9300-48P","serial_number":"FCW2345G0AB","platform":"C9300-48P","owner":"Default owner","registered_at":"2026-04-02T14:30:00Z","modules":[{"sku":"C9300-NM-8X","serial_number":"FCW2345G0CD","mac_address":null}]}
 ```
 
 ### Serial Whitelist File

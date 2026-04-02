@@ -232,7 +232,7 @@ impl AssetCache {
 One JSON object per line. Shared across multiple processes/tools — different asset tag prefixes coexist. ayciam owns the `Sxxxx` prefix.
 
 ```json
-{"asset_tag":"S0001","mac_addresses":["AABBCCDDEEFF"],"radio_mac_addresses":[],"sku":"C9300-48P","serial_number":"FCW2345G0AB","platform":"C9300","owner":"Default owner","modules":[{"sku":"C9300-NM-8X","serial_number":"FCW2345G0CD","mac_address":null}]}
+{"asset_tag":"S0001","mac_addresses":["AABBCCDDEEFF"],"radio_mac_addresses":[],"sku":"C9300-48P","serial_number":"FCW2345G0AB","platform":"C9300-48P","owner":"Default owner","modules":[{"sku":"C9300-NM-8X","serial_number":"FCW2345G0CD","mac_address":null}]}
 ```
 
 ### Serial Whitelist File

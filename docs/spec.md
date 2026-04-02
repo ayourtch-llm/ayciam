@@ -41,6 +41,7 @@ struct AssetRecord {
     serial_number: String,
     platform: Option<String>,          // From show version (e.g., "C9300")
     owner: String,
+    registered_at: String,             // ISO 8601 UTC timestamp (e.g., "2026-04-02T14:30:00Z")
     modules: Vec<ModuleRecord>,
 }
 ```
@@ -232,7 +233,7 @@ impl AssetCache {
 One JSON object per line. Shared across multiple processes/tools — different asset tag prefixes coexist. ayciam owns the `Sxxxx` prefix.
 
 ```json
-{"asset_tag":"S0001","mac_addresses":["AABBCCDDEEFF"],"radio_mac_addresses":[],"sku":"C9300-48P","serial_number":"FCW2345G0AB","platform":"C9300","owner":"Default owner","modules":[{"sku":"C9300-NM-8X","serial_number":"FCW2345G0CD","mac_address":null}]}
+{"asset_tag":"S0001","mac_addresses":["AABBCCDDEEFF"],"radio_mac_addresses":[],"sku":"C9300-48P","serial_number":"FCW2345G0AB","platform":"C9300","owner":"Default owner","registered_at":"2026-04-02T14:30:00Z","modules":[{"sku":"C9300-NM-8X","serial_number":"FCW2345G0CD","mac_address":null}]}
 ```
 
 ### Serial Whitelist File

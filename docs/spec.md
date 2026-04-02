@@ -78,6 +78,7 @@ struct AssetCacheInner {
 ```
 
 **Behavior:**
+- `new()` eagerly loads the inventory file and builds indexes. If the file does not exist, the cache starts empty.
 - On any lookup, check the file's mtime. If the file's mtime is at least 1 second newer than the mtime recorded when the cache was last loaded, reload and rebuild indexes.
 - All MAC lookups normalize input (strip delimiters, uppercase) before searching.
 - No `&mut self` in any public method signature — safe for parallel use.
@@ -128,7 +129,7 @@ struct RunConfig {
 The async `run()` function executes the following:
 
 **Startup:**
-1. If the serial whitelist file does not exist, create it and write all serial numbers from the existing inventory file (one per line). This ensures that if the whitelist is lost or recreated, all previously inventoried devices are immediately marked as known to aycallhome.
+1. If the serial whitelist file does not exist, create it and write all serial numbers from the existing inventory file (one per line). If the inventory file also does not exist, create an empty whitelist file. This ensures that if the whitelist is lost or recreated, all previously inventoried devices are immediately marked as known to aycallhome.
 
 **Loop:**
 1. **Poll** the unknown devices list from `unknown_url` via ayurl. The response is a JSON array of `aycallhome::Device` objects (as written by `aycallhome::save_devices`).
@@ -143,18 +144,18 @@ The async `run()` function executes the following:
       **Timeouts**: 10-second timeout per connection attempt. On connection error (not timeout), sleep 1 second before trying the next attempt.
 
       If all connection attempts fail, log a warning and skip to the next device.
-   c. **Run `show version`** (once — output is reused for verification and metadata extraction).
+   c. **Run `show version`** (once — output is reused for verification and metadata extraction). **Command timeout**: 30 seconds per command (`show version`, `show inventory`). If a command times out, log a warning, disconnect, and skip to the next device.
    d. **Verify serial**: Parse the serial number from the `show version` output. If it does not match `device.serial`, log a warning, disconnect, and skip to the next device.
    e. **Extract metadata**:
-      - From `show version` output (already captured in step 2c): base MAC address ("Base ethernet MAC Address" line), serial number, platform (from the `cisco <model> ... processor` line, e.g., `cisco C9300-48P (ARM) processor` → platform `C9300-48P`). Base MAC parsing is implemented locally (not reused from aycfggen, which does not extract MACs). The extraction is designed so per-SKU overrides can be introduced later.
-      - From `show inventory`: chassis PID (SKU), module PIDs, module serials, module MACs (if available).
+      - From `show version` output (already captured in step 2c): base MAC address ("Base ethernet MAC Address" line — if absent, log a warning and skip the device; a base MAC is always required), serial number, platform (from the `cisco <model> ... processor` line — extract the first token after `cisco`, then strip the variant suffix from the first hyphen-digit onward, e.g., `cisco C9300-48P (ARM) processor` → token `C9300-48P` → platform `C9300`). Base MAC parsing is implemented locally (not reused from aycfggen, which does not extract MACs). The extraction is designed so per-SKU overrides can be introduced later.
+      - From `show inventory`: chassis PID (SKU), module PIDs, module serials. Module MACs: `show inventory` does not include MAC addresses, so `mac_address` is always `None` for now.
       - Radio MAC addresses: leave empty for now.
-   f. **Ensure registered**: Call `ensure_registered` which, under flock on the inventory file:
+   f. **Ensure registered**: Call `ensure_registered` which, under advisory flock on the inventory file descriptor itself (no separate lock file):
       1. Checks if the serial already exists in the inventory. If so, returns the existing `AssetRecord`.
       2. If not, generates the next `Sxxxx` asset tag (scanning only `S`-prefixed tags to find the max, increment, zero-pad to min 4 digits).
-      3. Writes the new `AssetRecord` as a single JSON line via `O_APPEND`.
+      3. Writes the new `AssetRecord` as a single JSON line via `O_APPEND` (within the flock-held critical section; `O_APPEND` is redundant but harmless as a defense-in-depth measure).
       4. Returns the new `AssetRecord`.
-   g. **Write serial to whitelist**: Open the serial whitelist file with `O_APPEND` and write the serial number on its own line (matching aycallhome's plain-text whitelist format: one serial per line).
+   g. **Write serial to whitelist**: Read the serial whitelist file and check if the serial is already present. If not, append it on its own line via `O_APPEND` (matching aycallhome's plain-text whitelist format: one serial per line). If already present, do nothing.
 3. **Sleep** for `poll_interval`.
 4. **Repeat** from step 1.
 
@@ -201,8 +202,8 @@ pub fn ensure_registered(
     owner: &str,
 ) -> Result<AssetRecord>;
 
-/// Append a serial number to the whitelist file (O_APPEND).
-/// Duplicates are acceptable — this is a simple append-only signal.
+/// Add a serial number to the whitelist file if not already present.
+/// Reads the file first to check for duplicates, then appends via O_APPEND if needed.
 pub fn register_serial(serial_file: &Path, serial: &str) -> Result<()>;
 
 /// Seed the whitelist file with all serial numbers from the inventory.
@@ -231,7 +232,7 @@ impl AssetCache {
 One JSON object per line. Shared across multiple processes/tools — different asset tag prefixes coexist. ayciam owns the `Sxxxx` prefix.
 
 ```json
-{"asset_tag":"S0001","mac_addresses":["AABBCCDDEEFF"],"radio_mac_addresses":[],"sku":"C9300-48P","serial_number":"FCW2345G0AB","platform":"C9300-48P","owner":"Default owner","modules":[{"sku":"C9300-NM-8X","serial_number":"FCW2345G0CD","mac_address":null}]}
+{"asset_tag":"S0001","mac_addresses":["AABBCCDDEEFF"],"radio_mac_addresses":[],"sku":"C9300-48P","serial_number":"FCW2345G0AB","platform":"C9300","owner":"Default owner","modules":[{"sku":"C9300-NM-8X","serial_number":"FCW2345G0CD","mac_address":null}]}
 ```
 
 ### Serial Whitelist File

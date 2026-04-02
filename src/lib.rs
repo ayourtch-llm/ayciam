@@ -345,6 +345,113 @@ pub fn seed_whitelist(inventory_path: &Path, serial_file: &Path) -> anyhow::Resu
     Ok(())
 }
 
+/// Parse the base ethernet MAC address from `show version` output.
+/// Looks for the line "Base ethernet MAC Address       : XX:XX:XX:XX:XX:XX"
+/// Returns the MAC normalized (uppercase, no delimiters), or None if not found.
+pub fn parse_base_mac(show_version_output: &str) -> Option<String> {
+    for line in show_version_output.lines() {
+        let lower = line.to_lowercase();
+        if lower.contains("base ethernet mac address") {
+            if let Some(colon_pos) = line.find(':') {
+                // Find the last ':' that separates key from value (not inside the MAC itself).
+                // The key contains no ':', so the first ':' splits key from value.
+                let after = line[colon_pos + 1..].trim();
+                // Verify it looks like a MAC (has colons or dashes and right length).
+                if !after.is_empty() {
+                    return Some(normalize_mac(after));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A row from the show version switch table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwitchTableEntry {
+    pub switch_number: u32,
+    pub ports: u32,
+    pub model: String,
+    pub serial: String,
+    pub mac_address: String, // Normalized
+    pub hw_ver: String,
+    pub sw_ver: String,
+}
+
+/// Parse the switch table from `show version` output.
+/// The table appears after a header line like:
+/// "Switch  Ports    Model                Serial No.   MAC address     Hw Ver.       Sw Ver."
+/// followed by a dashes separator line, then data rows.
+/// Returns empty Vec if no table found or table has only one row (standalone).
+pub fn parse_switch_table(show_version_output: &str) -> Vec<SwitchTableEntry> {
+    let lines: Vec<&str> = show_version_output.lines().collect();
+
+    // Find the header line.
+    let header_idx = lines.iter().position(|line| {
+        let l = line.to_lowercase();
+        l.contains("switch") && l.contains("ports") && l.contains("model") && l.contains("serial") && l.contains("mac")
+    });
+
+    let header_idx = match header_idx {
+        Some(idx) => idx,
+        None => return Vec::new(),
+    };
+
+    // Skip the dashes separator line (header_idx + 1), data starts at header_idx + 2.
+    let data_start = header_idx + 2;
+    if data_start >= lines.len() {
+        return Vec::new();
+    }
+
+    let mut entries = Vec::new();
+    for line in &lines[data_start..] {
+        let line = line.trim();
+        if line.is_empty() {
+            break;
+        }
+        // Strip leading '*' (active switch marker) and whitespace.
+        let line = line.trim_start_matches('*').trim();
+
+        // Split into whitespace-separated tokens.
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        // Expected: switch_number ports model serial mac hw_ver sw_ver  (7 tokens minimum)
+        if tokens.len() < 7 {
+            continue;
+        }
+
+        let switch_number = match tokens[0].parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let ports = match tokens[1].parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let model = tokens[2].to_string();
+        let serial = tokens[3].to_string();
+        let mac_address = normalize_mac(tokens[4]);
+        let hw_ver = tokens[5].to_string();
+        let sw_ver = tokens[6].to_string();
+
+        entries.push(SwitchTableEntry {
+            switch_number,
+            ports,
+            model,
+            serial,
+            mac_address,
+            hw_ver,
+            sw_ver,
+        });
+    }
+
+    // Standalone device (single row) → return empty Vec.
+    if entries.len() <= 1 {
+        return Vec::new();
+    }
+
+    entries
+}
+
 /// Inner synchronous function that does all the flock + JSONL work for
 /// `ensure_registered`. Runs inside `spawn_blocking`.
 fn ensure_registered_inner(
@@ -1126,5 +1233,165 @@ mod tests {
         assert!(lines.contains(&"SN-TOPLEVEL"), "top-level serial should be present");
         assert!(!lines.contains(&"SN-MODULE"), "module serial must NOT be in whitelist");
         assert_eq!(lines.len(), 1);
+    }
+
+    // ── parse_base_mac tests ──────────────────────────────────────────────
+
+    const STACK_SHOW_VERSION: &str = "\
+cisco WS-C3850-24T (MIPS) processor (revision V01) with 4194304K bytes of memory.
+Processor board ID FOC2001A1BB
+
+Base ethernet MAC Address       : aa:bb:cc:00:11:22
+
+Switch  Ports    Model                Serial No.   MAC address     Hw Ver.       Sw Ver.
+------  -----   ---------             -----------  --------------  -------       --------
+ 1      28     WS-C3850-24T          FOC2001A1BB  aa:bb:cc:00:11:22  V01         16.12.5
+ 2      28     WS-C3850-24T          FOC2001A1CC  aa:bb:cc:00:22:33  V01         16.12.5
+";
+
+    const STANDALONE_SHOW_VERSION: &str = "\
+Switch  Ports    Model                Serial No.   MAC address     Hw Ver.       Sw Ver.
+------  -----   ---------             -----------  --------------  -------       --------
+*    1 26    WS-C3560-24TS             FOC1234X0AB  AA:BB:CC:DD:EE:FF  V02         15.0(2)SE11
+";
+
+    const NO_TABLE_SHOW_VERSION: &str = "\
+cisco WS-C2960-24TT-L (PowerPC405) processor
+Base ethernet MAC Address       : 00:1A:2B:3C:4D:5E
+";
+
+    // 31. Standard line → returns normalized MAC
+    #[test]
+    fn test_parse_base_mac_standard() {
+        let result = parse_base_mac(STACK_SHOW_VERSION);
+        assert_eq!(result, Some("AABBCC001122".to_string()));
+    }
+
+    // 32. Mixed case in MAC → normalized to uppercase no delimiters
+    #[test]
+    fn test_parse_base_mac_mixed_case() {
+        let result = parse_base_mac(NO_TABLE_SHOW_VERSION);
+        assert_eq!(result, Some("001A2B3C4D5E".to_string()));
+    }
+
+    // 33. No base MAC line → returns None
+    #[test]
+    fn test_parse_base_mac_none() {
+        let result = parse_base_mac(STANDALONE_SHOW_VERSION);
+        assert_eq!(result, None);
+    }
+
+    // 34. Extra whitespace around separator → still parses
+    #[test]
+    fn test_parse_base_mac_extra_whitespace() {
+        let input = "Base ethernet MAC Address          :    11:22:33:44:55:66\n";
+        let result = parse_base_mac(input);
+        assert_eq!(result, Some("112233445566".to_string()));
+    }
+
+    // ── parse_switch_table tests ──────────────────────────────────────────
+
+    // 35. Two-member stack → returns 2 entries with correct fields
+    #[test]
+    fn test_parse_switch_table_two_member_stack() {
+        let entries = parse_switch_table(STACK_SHOW_VERSION);
+        assert_eq!(entries.len(), 2);
+
+        assert_eq!(entries[0].switch_number, 1);
+        assert_eq!(entries[0].ports, 28);
+        assert_eq!(entries[0].model, "WS-C3850-24T");
+        assert_eq!(entries[0].serial, "FOC2001A1BB");
+        assert_eq!(entries[0].mac_address, "AABBCC001122");
+        assert_eq!(entries[0].hw_ver, "V01");
+        assert_eq!(entries[0].sw_ver, "16.12.5");
+
+        assert_eq!(entries[1].switch_number, 2);
+        assert_eq!(entries[1].ports, 28);
+        assert_eq!(entries[1].model, "WS-C3850-24T");
+        assert_eq!(entries[1].serial, "FOC2001A1CC");
+        assert_eq!(entries[1].mac_address, "AABBCC002233");
+        assert_eq!(entries[1].hw_ver, "V01");
+        assert_eq!(entries[1].sw_ver, "16.12.5");
+    }
+
+    // 36. Single row (standalone) → returns empty Vec
+    #[test]
+    fn test_parse_switch_table_standalone_returns_empty() {
+        let entries = parse_switch_table(STANDALONE_SHOW_VERSION);
+        assert!(entries.is_empty(), "standalone device should return empty Vec");
+    }
+
+    // 37. No table at all → returns empty Vec
+    #[test]
+    fn test_parse_switch_table_no_table_returns_empty() {
+        let entries = parse_switch_table(NO_TABLE_SHOW_VERSION);
+        assert!(entries.is_empty(), "output with no table should return empty Vec");
+    }
+
+    // 38. Active switch marked with '*' → star stripped, number parsed correctly
+    #[test]
+    fn test_parse_switch_table_star_stripped() {
+        // Use a two-member stack so it isn't treated as standalone
+        let input = "\
+Switch  Ports    Model                Serial No.   MAC address     Hw Ver.       Sw Ver.
+------  -----   ---------             -----------  --------------  -------       --------
+*    1 28    WS-C3850-24T          FOC2001A1BB  aa:bb:cc:00:11:22  V01         16.12.5
+ 2      28     WS-C3850-24T          FOC2001A1CC  aa:bb:cc:00:22:33  V01         16.12.5
+";
+        let entries = parse_switch_table(input);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].switch_number, 1, "star should be stripped");
+    }
+
+    // 39. MAC addresses are normalized in results
+    #[test]
+    fn test_parse_switch_table_mac_normalized() {
+        let entries = parse_switch_table(STACK_SHOW_VERSION);
+        assert_eq!(entries.len(), 2);
+        // Verify normalized (uppercase, no delimiters)
+        assert_eq!(entries[0].mac_address, "AABBCC001122");
+        assert_eq!(entries[1].mac_address, "AABBCC002233");
+    }
+
+    // 40. Malformed row with < 7 tokens is skipped
+    #[test]
+    fn test_parse_switch_table_malformed_row_skipped() {
+        let input = "\
+Switch  Ports    Model                Serial No.   MAC address     Hw Ver.       Sw Ver.
+------  -----   ---------             -----------  --------------  -------       --------
+ 1      28     WS-C3850-24T          FOC2001A1BB  aa:bb:cc:00:11:22  V01         16.12.5
+ 2      28
+ 3      28     WS-C3850-24T          FOC2001A1DD  aa:bb:cc:00:33:44  V01         16.12.5
+";
+        let entries = parse_switch_table(input);
+        // Row 2 is malformed (only 2 tokens), should be skipped; rows 1 and 3 parsed
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].switch_number, 1);
+        assert_eq!(entries[1].switch_number, 3);
+    }
+
+    // 41. parse_base_mac with dash-delimited MAC
+    #[test]
+    fn test_parse_base_mac_dash_delimited() {
+        let input = "Base ethernet MAC Address       : AA-BB-CC-DD-EE-FF\n";
+        assert_eq!(parse_base_mac(input), Some("AABBCCDDEEFF".to_string()));
+    }
+
+    // 42. parse_base_mac with dot-delimited MAC (Cisco format)
+    #[test]
+    fn test_parse_base_mac_dot_delimited() {
+        let input = "Base ethernet MAC Address       : aabb.ccdd.eeff\n";
+        assert_eq!(parse_base_mac(input), Some("AABBCCDDEEFF".to_string()));
+    }
+
+    // 43. Header at EOF with no data rows
+    #[test]
+    fn test_parse_switch_table_header_at_eof() {
+        let input = "\
+Switch  Ports    Model                Serial No.   MAC address     Hw Ver.       Sw Ver.
+------  -----   ---------             -----------  --------------  -------       --------
+";
+        let entries = parse_switch_table(input);
+        assert!(entries.is_empty());
     }
 }

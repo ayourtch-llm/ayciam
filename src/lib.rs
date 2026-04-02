@@ -882,6 +882,51 @@ pub async fn run(config: RunConfig) -> anyhow::Result<()> {
     }
 }
 
+// ─── run_single_device ───────────────────────────────────────────────────────
+
+/// Run a single discovery round for one device, as if it appeared in the unknown list.
+/// Creates a synthetic aycallhome::Device from the given serial and IP, then
+/// discovers, registers, and whitelists it. Returns the AssetRecords created.
+pub async fn run_single_device(
+    serial: &str,
+    ip: &str,
+    inventory_path: &Path,
+    serial_file: &Path,
+    owner: &str,
+    username: &str,
+    password: &str,
+) -> anyhow::Result<Vec<AssetRecord>> {
+    let (last_ipv4, last_ipv6) = match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => (Some(ip.to_string()), None),
+        Ok(std::net::IpAddr::V6(_)) => (None, Some(ip.to_string())),
+        Err(_) => (Some(ip.to_string()), None),
+    };
+
+    let device = aycallhome::Device {
+        serial: serial.to_string(),
+        version: None,
+        hostname: None,
+        model: None,
+        token: None,
+        last_ipv4,
+        last_ipv6,
+        last_seen_ipv4: None,
+        last_seen_ipv6: None,
+        first_seen: None,
+    };
+
+    let members = discover_device(&device, username, password).await?;
+
+    let mut records = Vec::new();
+    for metadata in &members {
+        let record = ensure_registered(inventory_path, metadata, owner).await?;
+        register_serial(serial_file, &metadata.serial_number)?;
+        records.push(record);
+    }
+
+    Ok(records)
+}
+
 // ─── discover_device ─────────────────────────────────────────────────────────
 
 /// Connect to a device, run show version + show inventory, and return metadata.

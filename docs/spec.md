@@ -150,7 +150,7 @@ The async `run()` function executes the following:
 
       If all connection attempts fail, log a warning and skip to the next device.
    c. **Run `show version`** (once — output is reused for verification and metadata extraction). **Command timeout**: 30 seconds per command (`show version`, `show inventory`). If a command times out, log a warning, disconnect, and skip to the next device.
-   d. **Verify serial**: Parse the `show version` output using `aycfggen::parse_show_version`. If it returns `None` or the `serial_number` field is empty, log an error and skip the device. Check that `device.serial` matches the parsed serial. For stacks, `show version` reports the primary serial; verify that it matches `device.serial`. If not, log a warning, disconnect, and skip to the next device.
+   d. **Verify serial**: Parse the `show version` output using `aycfggen::parse_show_version`. If it returns `None` or the `serial_number` field is empty, log an error and skip the device. Check that `device.serial` matches the parsed primary serial. If it does not match, parse the switch table from `show version` as a fallback — if `device.serial` matches any member serial in the switch table, accept the device (a non-primary stack member called home). If `device.serial` matches neither the primary serial nor any switch table member serial, log a warning, disconnect, and skip to the next device.
    e. **Extract metadata** — returns a `Vec<DeviceMetadata>` (one entry for standalone devices, multiple for stacks):
       - **Primary serial and platform** from `show version`: Use `aycfggen::parse_show_version` (reuse the result from step 2d). This extracts the primary serial number only (`System serial number` / `Processor board ID` line) and platform (`Model number` line). Per-member serials and MACs for stacks come from the switch table (see below).
       - **Base MAC address** from `show version` (standalone only): Parse the "Base ethernet MAC Address" line locally (aycfggen does not extract MACs). For standalone devices, if absent, log a warning and skip the device; a base MAC is always required. For stacks, per-member MACs come from the switch table instead. The extraction is designed so per-SKU overrides can be introduced later.
@@ -215,9 +215,9 @@ pub async fn discover_device(
 /// Idempotent registration: under flock (with 10-second timeout), checks
 /// if serial exists in inventory; if not, generates next Sxxxx tag and
 /// appends the record. Returns the AssetRecord (existing or newly created).
-/// Sync (blocking) — called directly from the async run() loop without
-/// spawn_blocking, as the operation is brief even at ~20K records.
-pub fn ensure_registered(
+/// Uses spawn_blocking internally to avoid blocking the async runtime
+/// during the flock wait (up to 10s) and file I/O.
+pub async fn ensure_registered(
     inventory_path: &Path,
     metadata: &DeviceMetadata,
     owner: &str,

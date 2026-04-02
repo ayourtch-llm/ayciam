@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// Normalize a MAC address to uppercase with no delimiters.
@@ -274,6 +276,72 @@ impl AssetCache {
             })
             .unwrap_or_default()
     }
+}
+
+/// Add a serial number to the whitelist file if not already present.
+/// Reads the file first to check for duplicates, then appends via O_APPEND if needed.
+/// No flock needed — for serials that ayciam appends, ayciam is the sole appender.
+/// TOCTOU race with concurrent non-ayciam writers is accepted — duplicate
+/// lines are tolerable (consumers parse into a set).
+/// Sync — no flock wait, just a quick file read + conditional append.
+pub fn register_serial(serial_file: &Path, serial: &str) -> anyhow::Result<()> {
+    // Check if already present, handling missing file gracefully.
+    if let Ok(contents) = std::fs::read_to_string(serial_file) {
+        let already_present = contents.lines().any(|line| {
+            let trimmed = line.trim();
+            // Skip comments and blank lines; compare bare serials.
+            !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed == serial
+        });
+        if already_present {
+            return Ok(());
+        }
+    }
+
+    // Append (or create) the serial on its own line using O_APPEND.
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(serial_file)?;
+    writeln!(file, "{}", serial)?;
+    Ok(())
+}
+
+/// Seed the whitelist file with all serial numbers from the inventory.
+/// Called at startup if the whitelist file does not exist.
+/// Malformed JSONL lines are skipped with a warning.
+pub fn seed_whitelist(inventory_path: &Path, serial_file: &Path) -> anyhow::Result<()> {
+    let serials: Vec<String> = match std::fs::read_to_string(inventory_path) {
+        Err(_) => {
+            // Inventory doesn't exist; produce an empty whitelist.
+            Vec::new()
+        }
+        Ok(contents) => {
+            let mut serials = Vec::new();
+            for (lineno, line) in contents.lines().enumerate() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<AssetRecord>(line) {
+                    Ok(record) => serials.push(record.serial_number),
+                    Err(e) => {
+                        eprintln!(
+                            "ayciam: seed_whitelist: skipping malformed JSONL line {}: {}",
+                            lineno + 1,
+                            e
+                        );
+                    }
+                }
+            }
+            serials
+        }
+    };
+
+    let mut file = std::fs::File::create(serial_file)?;
+    for serial in &serials {
+        writeln!(file, "{}", serial)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -579,5 +647,146 @@ mod tests {
         let results = cache.lookup_by_asset_tag("ASSET-002");
         assert_eq!(results.len(), 1);
         assert_eq!(results[0], rec2);
+    }
+
+    // ── register_serial tests ─────────────────────────────────────────────
+
+    // 13. File doesn't exist → creates file with the serial
+    #[test]
+    fn test_register_serial_creates_file() {
+        let dir = TempDir::new().unwrap();
+        let serial_file = dir.path().join("serials.txt");
+
+        register_serial(&serial_file, "SN-NEW").unwrap();
+
+        let contents = std::fs::read_to_string(&serial_file).unwrap();
+        assert!(contents.lines().any(|l| l == "SN-NEW"));
+    }
+
+    // 14. File exists, serial not present → appends serial
+    #[test]
+    fn test_register_serial_appends_when_missing() {
+        let dir = TempDir::new().unwrap();
+        let serial_file = dir.path().join("serials.txt");
+
+        std::fs::write(&serial_file, "EXISTING\n").unwrap();
+        register_serial(&serial_file, "SN-ADDED").unwrap();
+
+        let contents = std::fs::read_to_string(&serial_file).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert!(lines.contains(&"EXISTING"));
+        assert!(lines.contains(&"SN-ADDED"));
+    }
+
+    // 15. File exists, serial already present → no change
+    #[test]
+    fn test_register_serial_no_duplicate() {
+        let dir = TempDir::new().unwrap();
+        let serial_file = dir.path().join("serials.txt");
+
+        std::fs::write(&serial_file, "SN-DUP\n").unwrap();
+        register_serial(&serial_file, "SN-DUP").unwrap();
+
+        let contents = std::fs::read_to_string(&serial_file).unwrap();
+        let count = contents.lines().filter(|l| *l == "SN-DUP").count();
+        assert_eq!(count, 1, "serial should appear exactly once");
+    }
+
+    // 16. File with comments and blank lines — serial still detected
+    #[test]
+    fn test_register_serial_detects_through_comments() {
+        let dir = TempDir::new().unwrap();
+        let serial_file = dir.path().join("serials.txt");
+
+        std::fs::write(&serial_file, "# a comment\n\nSN-EXISTS\n  \n").unwrap();
+        register_serial(&serial_file, "SN-EXISTS").unwrap();
+
+        let contents = std::fs::read_to_string(&serial_file).unwrap();
+        let count = contents.lines().filter(|l| *l == "SN-EXISTS").count();
+        assert_eq!(count, 1, "serial should not be duplicated despite comments/blanks");
+    }
+
+    // ── seed_whitelist tests ──────────────────────────────────────────────
+
+    fn make_record_json(serial: &str) -> String {
+        let rec = sample_record(&format!("ASSET-{}", serial), serial, "AA:BB:CC:DD:EE:FF");
+        serde_json::to_string(&rec).unwrap()
+    }
+
+    // 17. Inventory has records → whitelist gets all top-level serials
+    #[test]
+    fn test_seed_whitelist_writes_serials() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("inventory.jsonl");
+        let wl = dir.path().join("whitelist.txt");
+
+        std::fs::write(&inv, format!("{}\n{}\n", make_record_json("SN-A"), make_record_json("SN-B"))).unwrap();
+
+        seed_whitelist(&inv, &wl).unwrap();
+
+        let contents = std::fs::read_to_string(&wl).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert!(lines.contains(&"SN-A"));
+        assert!(lines.contains(&"SN-B"));
+        assert_eq!(lines.len(), 2);
+    }
+
+    // 18. Inventory has malformed lines → skipped, good serials still written
+    #[test]
+    fn test_seed_whitelist_skips_malformed() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("inventory.jsonl");
+        let wl = dir.path().join("whitelist.txt");
+
+        let good = make_record_json("SN-GOOD");
+        std::fs::write(&inv, format!("{}\n{{not valid}}\n{}\n", good, make_record_json("SN-ALSO-GOOD"))).unwrap();
+
+        seed_whitelist(&inv, &wl).unwrap();
+
+        let contents = std::fs::read_to_string(&wl).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert!(lines.contains(&"SN-GOOD"));
+        assert!(lines.contains(&"SN-ALSO-GOOD"));
+        assert_eq!(lines.len(), 2);
+    }
+
+    // 19. Inventory doesn't exist → empty whitelist file
+    #[test]
+    fn test_seed_whitelist_no_inventory_writes_empty() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("nonexistent_inventory.jsonl");
+        let wl = dir.path().join("whitelist.txt");
+
+        seed_whitelist(&inv, &wl).unwrap();
+
+        let contents = std::fs::read_to_string(&wl).unwrap();
+        assert!(contents.is_empty(), "whitelist should be empty when inventory missing");
+    }
+
+    // 20. Module serials NOT included in whitelist
+    #[test]
+    fn test_seed_whitelist_excludes_module_serials() {
+        let dir = TempDir::new().unwrap();
+        let inv = dir.path().join("inventory.jsonl");
+        let wl = dir.path().join("whitelist.txt");
+
+        let mut rec = sample_record("ASSET-001", "SN-TOPLEVEL", "AA:BB:CC:DD:EE:01");
+        rec.modules = vec![
+            ModuleRecord {
+                sku: "MOD-SKU".to_string(),
+                serial_number: "SN-MODULE".to_string(),
+                mac_address: None,
+            },
+        ];
+        let line = serde_json::to_string(&rec).unwrap();
+        std::fs::write(&inv, format!("{}\n", line)).unwrap();
+
+        seed_whitelist(&inv, &wl).unwrap();
+
+        let contents = std::fs::read_to_string(&wl).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert!(lines.contains(&"SN-TOPLEVEL"), "top-level serial should be present");
+        assert!(!lines.contains(&"SN-MODULE"), "module serial must NOT be in whitelist");
+        assert_eq!(lines.len(), 1);
     }
 }

@@ -620,16 +620,18 @@ pub fn build_metadata(
     // Parse switch table (multi-row = stack, empty = standalone)
     let switch_table = parse_switch_table(show_version_output);
 
-    // Verify expected serial
-    let serial_in_primary = sv.serial_number == expected_serial;
-    let serial_in_table = switch_table.iter().any(|e| e.serial == expected_serial);
-    if !serial_in_primary && !serial_in_table {
-        anyhow::bail!(
-            "serial {} not found: primary serial is {}, switch table has {} entries",
-            expected_serial,
-            sv.serial_number,
-            switch_table.len()
-        );
+    // Verify expected serial ("ANY" skips the check)
+    if expected_serial != "ANY" {
+        let serial_in_primary = sv.serial_number == expected_serial;
+        let serial_in_table = switch_table.iter().any(|e| e.serial == expected_serial);
+        if !serial_in_primary && !serial_in_table {
+            anyhow::bail!(
+                "serial {} not found: primary serial is {}, switch table has {} entries",
+                expected_serial,
+                sv.serial_number,
+                switch_table.len()
+            );
+        }
     }
 
     // Parse inventory
@@ -2086,7 +2088,36 @@ System serial number            : FOC1234X0AB
         assert_eq!(result[0].flavor, "ios");
     }
 
-    // 55. Empty inventory → error
+    // 55. "ANY" serial skips serial verification
+    #[test]
+    fn test_build_metadata_any_serial_skips_check() {
+        // Use a serial that doesn't match the device at all — "ANY" should bypass
+        let result = build_metadata(
+            STANDALONE_SHOW_VERSION_BM,
+            STANDALONE_SHOW_INVENTORY_BM,
+            "ANY",
+        )
+        .unwrap();
+        assert_eq!(result.len(), 1);
+        // Should use the actual device serial, not "ANY"
+        assert_eq!(result[0].serial_number, "FOC1234X0AB");
+    }
+
+    // 56. "ANY" serial works for stacks too
+    #[test]
+    fn test_build_metadata_any_serial_stack() {
+        let result = build_metadata(
+            STACK_SHOW_VERSION_BM,
+            STACK_SHOW_INVENTORY_BM,
+            "ANY",
+        )
+        .unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].serial_number, "FOC2001A1BB");
+        assert_eq!(result[1].serial_number, "FOC2001A1CC");
+    }
+
+    // 57. Empty inventory → error
     #[test]
     fn test_build_metadata_empty_inventory_error() {
         let result = build_metadata(STANDALONE_SHOW_VERSION_BM, "", "FOC1234X0AB");

@@ -1,3 +1,8 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
 /// Normalize a MAC address to uppercase with no delimiters.
 pub fn normalize_mac(mac: &str) -> String {
     mac.chars()
@@ -6,9 +11,278 @@ pub fn normalize_mac(mac: &str) -> String {
         .to_uppercase()
 }
 
+#[derive(Clone, Debug)]
+pub struct DeviceMetadata {
+    pub vendor: String,
+    pub flavor: String,
+    pub mac_addresses: Vec<String>,
+    pub radio_mac_addresses: Vec<String>,
+    pub sku: String,
+    pub serial_number: String,
+    pub platform: Option<String>,
+    pub modules: Vec<ModuleRecord>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AssetRecord {
+    pub asset_tag: String,
+    pub vendor: String,
+    pub flavor: String,
+    pub mac_addresses: Vec<String>,
+    pub radio_mac_addresses: Vec<String>,
+    pub sku: String,
+    pub serial_number: String,
+    pub platform: Option<String>,
+    pub owner: String,
+    pub registered_at: String,
+    pub modules: Vec<ModuleRecord>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ModuleRecord {
+    pub sku: String,
+    pub serial_number: String,
+    pub mac_address: Option<String>,
+}
+
+struct AssetCacheInner {
+    records: Vec<AssetRecord>,
+    by_asset_tag: HashMap<String, Vec<usize>>,
+    by_mac: HashMap<String, Vec<usize>>,
+    by_serial: HashMap<String, Vec<usize>>,
+    by_radio_mac: HashMap<String, Vec<usize>>,
+    last_mtime: Option<SystemTime>,
+    force_reload: bool,
+}
+
+impl AssetCacheInner {
+    fn empty() -> Self {
+        AssetCacheInner {
+            records: Vec::new(),
+            by_asset_tag: HashMap::new(),
+            by_mac: HashMap::new(),
+            by_serial: HashMap::new(),
+            by_radio_mac: HashMap::new(),
+            last_mtime: None,
+            force_reload: false,
+        }
+    }
+
+    fn build_indexes(&mut self) {
+        self.by_asset_tag.clear();
+        self.by_mac.clear();
+        self.by_serial.clear();
+        self.by_radio_mac.clear();
+
+        for (idx, record) in self.records.iter().enumerate() {
+            self.by_asset_tag
+                .entry(record.asset_tag.clone())
+                .or_default()
+                .push(idx);
+
+            self.by_serial
+                .entry(record.serial_number.clone())
+                .or_default()
+                .push(idx);
+
+            for mac in &record.mac_addresses {
+                self.by_mac
+                    .entry(normalize_mac(mac))
+                    .or_default()
+                    .push(idx);
+            }
+
+            for mac in &record.radio_mac_addresses {
+                self.by_radio_mac
+                    .entry(normalize_mac(mac))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+}
+
+pub struct AssetCache {
+    inner: std::sync::RwLock<AssetCacheInner>,
+    inventory_path: PathBuf,
+}
+
+fn load_from_path(path: &std::path::Path) -> (Vec<AssetRecord>, Option<SystemTime>) {
+    match std::fs::metadata(path) {
+        Err(_) => (Vec::new(), None),
+        Ok(meta) => {
+            let mtime = meta.modified().ok();
+            match std::fs::read_to_string(path) {
+                Err(_) => (Vec::new(), mtime),
+                Ok(contents) => {
+                    let mut records = Vec::new();
+                    for (lineno, line) in contents.lines().enumerate() {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<AssetRecord>(line) {
+                            Ok(record) => records.push(record),
+                            Err(e) => {
+                                eprintln!(
+                                    "ayciam: skipping malformed JSONL line {}: {}",
+                                    lineno + 1,
+                                    e
+                                );
+                            }
+                        }
+                    }
+                    (records, mtime)
+                }
+            }
+        }
+    }
+}
+
+fn reload_inner(inner: &mut AssetCacheInner, path: &std::path::Path) {
+    let (records, mtime) = load_from_path(path);
+    inner.records = records;
+    inner.last_mtime = mtime;
+    inner.force_reload = false;
+    inner.build_indexes();
+}
+
+impl AssetCache {
+    pub fn new(inventory_path: PathBuf) -> anyhow::Result<Self> {
+        let mut inner = AssetCacheInner::empty();
+        reload_inner(&mut inner, &inventory_path);
+        Ok(AssetCache {
+            inner: std::sync::RwLock::new(inner),
+            inventory_path,
+        })
+    }
+
+    pub fn invalidate(&self) {
+        let mut inner = self.inner.write().unwrap();
+        inner.force_reload = true;
+    }
+
+    fn check_reload(&self) {
+        // First check with a read lock whether reload is needed.
+        let needs_reload = {
+            let inner = self.inner.read().unwrap();
+            if inner.force_reload {
+                true
+            } else {
+                match std::fs::metadata(&self.inventory_path) {
+                    Err(_) => false,
+                    Ok(meta) => match meta.modified() {
+                        Err(_) => false,
+                        Ok(file_mtime) => match inner.last_mtime {
+                            None => true,
+                            Some(recorded) => {
+                                file_mtime
+                                    .duration_since(recorded)
+                                    .map(|d| d.as_secs() >= 1)
+                                    .unwrap_or(false)
+                            }
+                        },
+                    },
+                }
+            }
+        };
+
+        if needs_reload {
+            let mut inner = self.inner.write().unwrap();
+            // Re-check under write lock to avoid TOCTOU.
+            let still_needs = if inner.force_reload {
+                true
+            } else {
+                match std::fs::metadata(&self.inventory_path) {
+                    Err(_) => false,
+                    Ok(meta) => match meta.modified() {
+                        Err(_) => false,
+                        Ok(file_mtime) => match inner.last_mtime {
+                            None => true,
+                            Some(recorded) => file_mtime
+                                .duration_since(recorded)
+                                .map(|d| d.as_secs() >= 1)
+                                .unwrap_or(false),
+                        },
+                    },
+                }
+            };
+            if still_needs {
+                reload_inner(&mut inner, &self.inventory_path);
+            }
+        }
+    }
+
+    pub fn lookup_by_asset_tag(&self, tag: &str) -> Vec<AssetRecord> {
+        self.check_reload();
+        let inner = self.inner.read().unwrap();
+        inner
+            .by_asset_tag
+            .get(tag)
+            .map(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|&i| inner.records.get(i).cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn lookup_by_mac(&self, mac: &str) -> Vec<AssetRecord> {
+        self.check_reload();
+        let normalized = normalize_mac(mac);
+        let inner = self.inner.read().unwrap();
+        inner
+            .by_mac
+            .get(&normalized)
+            .map(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|&i| inner.records.get(i).cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn lookup_by_serial(&self, serial: &str) -> Vec<AssetRecord> {
+        self.check_reload();
+        let inner = self.inner.read().unwrap();
+        inner
+            .by_serial
+            .get(serial)
+            .map(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|&i| inner.records.get(i).cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn lookup_by_radio_mac(&self, mac: &str) -> Vec<AssetRecord> {
+        self.check_reload();
+        let normalized = normalize_mac(mac);
+        let inner = self.inner.read().unwrap();
+        inner
+            .by_radio_mac
+            .get(&normalized)
+            .map(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|&i| inner.records.get(i).cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    // ── normalize_mac tests (unchanged) ────────────────────────────────────
 
     #[test]
     fn test_colon_separated() {
@@ -48,5 +322,262 @@ mod tests {
     #[test]
     fn test_lowercase_no_delimiters() {
         assert_eq!(normalize_mac("aabbccddeeff"), "AABBCCDDEEFF");
+    }
+
+    // ── helpers ────────────────────────────────────────────────────────────
+
+    fn sample_record(asset_tag: &str, serial: &str, mac: &str) -> AssetRecord {
+        AssetRecord {
+            asset_tag: asset_tag.to_string(),
+            vendor: "cisco".to_string(),
+            flavor: "ios".to_string(),
+            mac_addresses: vec![mac.to_string()],
+            radio_mac_addresses: vec![],
+            sku: "C9300-48P".to_string(),
+            serial_number: serial.to_string(),
+            platform: Some("C9300-48P".to_string()),
+            owner: "ops".to_string(),
+            registered_at: "2024-01-01T00:00:00Z".to_string(),
+            modules: vec![],
+        }
+    }
+
+    fn write_records(path: &std::path::Path, records: &[AssetRecord]) {
+        let mut f = std::fs::File::create(path).unwrap();
+        for r in records {
+            let line = serde_json::to_string(r).unwrap();
+            writeln!(f, "{}", line).unwrap();
+        }
+    }
+
+    // ── AssetCache tests ───────────────────────────────────────────────────
+
+    // 1. new() with nonexistent file → empty cache, all lookups return empty
+    #[test]
+    fn test_new_nonexistent_file_empty_cache() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("nonexistent.jsonl");
+        let cache = AssetCache::new(path).unwrap();
+
+        assert!(cache.lookup_by_asset_tag("ANY").is_empty());
+        assert!(cache.lookup_by_mac("AA:BB:CC:DD:EE:FF").is_empty());
+        assert!(cache.lookup_by_serial("SN001").is_empty());
+        assert!(cache.lookup_by_radio_mac("AABBCCDDEEFF").is_empty());
+    }
+
+    // 2. new() with valid JSONL file → lookups work
+    #[test]
+    fn test_new_with_valid_jsonl() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inventory.jsonl");
+        let rec = sample_record("ASSET-001", "SN001", "AA:BB:CC:DD:EE:01");
+        write_records(&path, &[rec.clone()]);
+
+        let cache = AssetCache::new(path).unwrap();
+        let results = cache.lookup_by_asset_tag("ASSET-001");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0], rec);
+    }
+
+    // 3. lookup_by_serial finds the right record
+    #[test]
+    fn test_lookup_by_serial() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inventory.jsonl");
+        let rec1 = sample_record("ASSET-001", "SN001", "AA:BB:CC:DD:EE:01");
+        let rec2 = sample_record("ASSET-002", "SN002", "AA:BB:CC:DD:EE:02");
+        write_records(&path, &[rec1.clone(), rec2.clone()]);
+
+        let cache = AssetCache::new(path).unwrap();
+        let results = cache.lookup_by_serial("SN002");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0], rec2);
+
+        // Other serial should not appear
+        assert!(cache.lookup_by_serial("SN999").is_empty());
+    }
+
+    // 4. lookup_by_mac normalizes input and finds records
+    #[test]
+    fn test_lookup_by_mac_normalizes_input() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inventory.jsonl");
+        // Store MAC with colons
+        let rec = sample_record("ASSET-001", "SN001", "aa:bb:cc:dd:ee:01");
+        write_records(&path, &[rec.clone()]);
+
+        let cache = AssetCache::new(path).unwrap();
+
+        // Query with dashes
+        let r1 = cache.lookup_by_mac("AA-BB-CC-DD-EE-01");
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0], rec);
+
+        // Query already normalized
+        let r2 = cache.lookup_by_mac("AABBCCDDEE01");
+        assert_eq!(r2.len(), 1);
+
+        // Query with dots
+        let r3 = cache.lookup_by_mac("aabb.ccdd.ee01");
+        assert_eq!(r3.len(), 1);
+
+        // Wrong MAC returns nothing
+        assert!(cache.lookup_by_mac("FF:FF:FF:FF:FF:FF").is_empty());
+    }
+
+    // 5. lookup_by_asset_tag works
+    #[test]
+    fn test_lookup_by_asset_tag() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inventory.jsonl");
+        let rec = sample_record("ASSET-XYZ", "SN100", "AA:BB:CC:DD:EE:AA");
+        write_records(&path, &[rec.clone()]);
+
+        let cache = AssetCache::new(path).unwrap();
+        let results = cache.lookup_by_asset_tag("ASSET-XYZ");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0], rec);
+
+        assert!(cache.lookup_by_asset_tag("ASSET-MISSING").is_empty());
+    }
+
+    // 6. lookup_by_radio_mac works (empty radio MACs returning nothing)
+    #[test]
+    fn test_lookup_by_radio_mac_empty() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inventory.jsonl");
+        // sample_record has no radio MACs
+        let rec = sample_record("ASSET-001", "SN001", "AA:BB:CC:DD:EE:01");
+        write_records(&path, &[rec]);
+
+        let cache = AssetCache::new(path).unwrap();
+        assert!(cache.lookup_by_radio_mac("AA:BB:CC:DD:EE:01").is_empty());
+        assert!(cache.lookup_by_radio_mac("AABBCCDDEEFF").is_empty());
+    }
+
+    #[test]
+    fn test_lookup_by_radio_mac_with_data() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inventory.jsonl");
+        let mut rec = sample_record("ASSET-001", "SN001", "AA:BB:CC:DD:EE:01");
+        rec.radio_mac_addresses = vec!["11:22:33:44:55:66".to_string()];
+        write_records(&path, &[rec.clone()]);
+
+        let cache = AssetCache::new(path).unwrap();
+        let results = cache.lookup_by_radio_mac("11-22-33-44-55-66");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0], rec);
+    }
+
+    // 7. Malformed JSONL lines are skipped
+    #[test]
+    fn test_malformed_jsonl_lines_skipped() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inventory.jsonl");
+
+        let rec = sample_record("ASSET-GOOD", "SN-GOOD", "AA:BB:CC:DD:EE:FF");
+        let good_line = serde_json::to_string(&rec).unwrap();
+
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(f, "{}", good_line).unwrap();
+        writeln!(f, "{{this is not valid json}}").unwrap();
+        writeln!(f, r#"{{"missing":"fields"}}"#).unwrap();
+
+        let cache = AssetCache::new(path).unwrap();
+        // Only the good record should be loaded
+        let results = cache.lookup_by_asset_tag("ASSET-GOOD");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0], rec);
+    }
+
+    // 8. invalidate() forces reload on next lookup
+    #[test]
+    fn test_invalidate_forces_reload() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inventory.jsonl");
+
+        let rec1 = sample_record("ASSET-001", "SN001", "AA:BB:CC:DD:EE:01");
+        write_records(&path, &[rec1]);
+
+        let cache = AssetCache::new(path.clone()).unwrap();
+        assert_eq!(cache.lookup_by_asset_tag("ASSET-001").len(), 1);
+
+        // Write a new record to the file (same mtime bucket — invalidate bypasses mtime)
+        let rec2 = sample_record("ASSET-002", "SN002", "AA:BB:CC:DD:EE:02");
+        write_records(&path, &[rec2.clone()]);
+
+        // Without invalidate the cache might still serve stale data (mtime may not differ).
+        // After invalidate(), next lookup must reload.
+        cache.invalidate();
+
+        let results = cache.lookup_by_asset_tag("ASSET-002");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0], rec2);
+
+        // Old record should no longer be present
+        assert!(cache.lookup_by_asset_tag("ASSET-001").is_empty());
+    }
+
+    // 9. Empty file → empty cache
+    #[test]
+    fn test_empty_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inventory.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let cache = AssetCache::new(path).unwrap();
+        assert!(cache.lookup_by_serial("ANY").is_empty());
+    }
+
+    // 10. Whitespace-only lines are skipped
+    #[test]
+    fn test_whitespace_only_lines() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inventory.jsonl");
+        let rec = sample_record("ASSET-001", "SN001", "AABBCCDDEEFF");
+        let line = serde_json::to_string(&rec).unwrap();
+        std::fs::write(&path, format!("\n  \n{}\n  \n", line)).unwrap();
+        let cache = AssetCache::new(path).unwrap();
+        assert_eq!(cache.lookup_by_serial("SN001").len(), 1);
+    }
+
+    // 11. Duplicate serials return multiple records
+    #[test]
+    fn test_duplicate_serial_returns_multiple() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inventory.jsonl");
+        let rec1 = sample_record("ASSET-001", "SN-DUP", "AABBCCDDEE01");
+        let rec2 = sample_record("ASSET-002", "SN-DUP", "AABBCCDDEE02");
+        write_records(&path, &[rec1, rec2]);
+        let cache = AssetCache::new(path).unwrap();
+        assert_eq!(cache.lookup_by_serial("SN-DUP").len(), 2);
+    }
+
+    // 12. Mtime-based reload: write file, create cache, wait (fake via touch), verify new record
+    #[test]
+    fn test_mtime_based_reload() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("inventory.jsonl");
+
+        let rec1 = sample_record("ASSET-001", "SN001", "AA:BB:CC:DD:EE:01");
+        write_records(&path, &[rec1.clone()]);
+
+        let cache = AssetCache::new(path.clone()).unwrap();
+        assert_eq!(cache.lookup_by_asset_tag("ASSET-001").len(), 1);
+
+        // Write updated content AND set mtime to 2 seconds in the future
+        let rec2 = sample_record("ASSET-002", "SN002", "AA:BB:CC:DD:EE:02");
+        write_records(&path, &[rec1.clone(), rec2.clone()]);
+
+        // Advance the file's mtime by 2 seconds so it triggers the ≥1s threshold
+        let file = std::fs::File::open(&path).unwrap();
+        let current_mtime = file.metadata().unwrap().modified().unwrap();
+        let future_mtime = current_mtime + std::time::Duration::from_secs(2);
+        let future_filetime = filetime::FileTime::from_system_time(future_mtime);
+        filetime::set_file_mtime(&path, future_filetime).unwrap();
+
+        // Next lookup should detect the mtime difference and reload
+        let results = cache.lookup_by_asset_tag("ASSET-002");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0], rec2);
     }
 }

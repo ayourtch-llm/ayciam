@@ -957,7 +957,11 @@ pub async fn discover_device(
     let mut conn = None;
 
     for (i, (ip, port, conntype)) in attempts.iter().enumerate() {
-        let target = format!("{}:{}", ip, port);
+        let target = if ip.contains(':') {
+            format!("[{}]:{}", ip, port)
+        } else {
+            format!("{}:{}", ip, port)
+        };
         match tokio::time::timeout(
             conn_timeout,
             ayclic::CiscoIosConn::new(&target, conntype.clone(), username, password),

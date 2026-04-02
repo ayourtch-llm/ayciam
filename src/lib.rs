@@ -787,6 +787,101 @@ pub fn build_metadata(
     }
 }
 
+// ─── RunConfig + run() ───────────────────────────────────────────────────────
+
+#[derive(Debug)]
+pub struct RunConfig {
+    pub unknown_url: String,
+    pub inventory_path: PathBuf,
+    pub serial_file: PathBuf,
+    pub poll_interval: std::time::Duration,
+    pub owner: String,
+    pub username: String,
+    pub password: String,
+}
+
+/// Main discovery loop. Runs until cancelled.
+pub async fn run(config: RunConfig) -> anyhow::Result<()> {
+    // Startup: create whitelist if it doesn't exist
+    {
+        // O_CREAT | O_EXCL via create_new
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&config.serial_file)
+        {
+            Ok(_file) => {
+                // File was just created — seed it
+                seed_whitelist(&config.inventory_path, &config.serial_file)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // File exists — skip seeding
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    // Create the asset cache
+    let cache = AssetCache::new(config.inventory_path.clone())?;
+
+    loop {
+        // Poll unknown devices
+        match fetch_unknown(&config.unknown_url).await {
+            Ok(devices) => {
+                for device in &devices {
+                    // Try to discover the device
+                    let members =
+                        match discover_device(device, &config.username, &config.password).await {
+                            Ok(m) => m,
+                            Err(e) => {
+                                eprintln!(
+                                    "ayciam: failed to discover device {}: {}",
+                                    device.serial, e
+                                );
+                                continue;
+                            }
+                        };
+
+                    for metadata in &members {
+                        // Check cache first
+                        if !cache.lookup_by_serial(&metadata.serial_number).is_empty() {
+                            // Already registered — skip to whitelist
+                        } else {
+                            // Register
+                            match ensure_registered(
+                                &config.inventory_path,
+                                metadata,
+                                &config.owner,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    cache.invalidate();
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "ayciam: failed to register {}: {}",
+                                        metadata.serial_number, e
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // Write serial to whitelist (fatal on error per spec)
+                        register_serial(&config.serial_file, &metadata.serial_number)?;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("ayciam: failed to fetch unknown devices: {}", e);
+            }
+        }
+
+        tokio::time::sleep(config.poll_interval).await;
+    }
+}
+
 // ─── discover_device ─────────────────────────────────────────────────────────
 
 /// Connect to a device, run show version + show inventory, and return metadata.
@@ -1996,5 +2091,74 @@ PID: WS-C3850-24T  , VID: V01  , SN: FOC2001A1CC
         assert_eq!(result[0].modules.len(), 1);
         assert_eq!(result[0].modules[0].sku, "PWR-C1-715W");
         assert_eq!(result[0].modules[0].serial_number, "PSU001");
+    }
+
+    // ── run() startup whitelist seeding (O_CREAT|O_EXCL) ──────────────────
+
+    /// Verify that create_new succeeds on a missing file (seeding path) and
+    /// fails with AlreadyExists on an existing file (skip-seeding path).
+    #[test]
+    fn test_run_startup_creates_whitelist_once() {
+        let dir = TempDir::new().unwrap();
+        let serial_file = dir.path().join("serials.txt");
+        let inventory_path = dir.path().join("inventory.jsonl");
+
+        // Write a one-record inventory so seed_whitelist has something to write.
+        {
+            let record = AssetRecord {
+                asset_tag: "S0001".to_string(),
+                vendor: "cisco".to_string(),
+                flavor: "ios".to_string(),
+                mac_addresses: vec!["AABBCCDDEEFF".to_string()],
+                radio_mac_addresses: vec![],
+                sku: "C9300-48P".to_string(),
+                serial_number: "FOC1111SEED".to_string(),
+                platform: Some("C9300-48P".to_string()),
+                owner: "TestOwner".to_string(),
+                registered_at: "2024-01-01T00:00:00Z".to_string(),
+                modules: vec![],
+            };
+            let mut f = std::fs::File::create(&inventory_path).unwrap();
+            writeln!(f, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+        }
+
+        // First attempt: file absent → create_new succeeds → seed_whitelist runs.
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&serial_file)
+        {
+            Ok(_file) => {
+                seed_whitelist(&inventory_path, &serial_file).unwrap();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                panic!("expected file to be created, but AlreadyExists was returned");
+            }
+            Err(e) => panic!("unexpected error: {}", e),
+        }
+
+        // Whitelist should now contain the seeded serial.
+        let contents = std::fs::read_to_string(&serial_file).unwrap();
+        assert!(
+            contents.lines().any(|l| l.trim() == "FOC1111SEED"),
+            "seeded serial not found in whitelist"
+        );
+
+        // Second attempt: file exists → create_new returns AlreadyExists.
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&serial_file)
+        {
+            Ok(_) => panic!("expected AlreadyExists, but file was created again"),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Correct: skip seeding
+            }
+            Err(e) => panic!("unexpected error: {}", e),
+        }
+
+        // Contents should be unchanged after the second attempt.
+        let contents2 = std::fs::read_to_string(&serial_file).unwrap();
+        assert_eq!(contents, contents2, "whitelist should not change on second startup");
     }
 }

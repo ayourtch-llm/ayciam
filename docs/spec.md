@@ -134,7 +134,7 @@ struct RunConfig {
 The async `run()` function executes the following:
 
 **Startup:**
-1. Attempt to create the serial whitelist file using `O_CREAT | O_EXCL` (atomic create-if-absent). If created, write all serial numbers from the existing inventory file (one per line, skipping malformed JSONL lines with a warning). If the inventory file also does not exist, leave the whitelist empty. If the file already exists (`EEXIST`), skip seeding. This ensures that if the whitelist is lost or recreated, all previously inventoried devices are immediately marked as known to aycallhome, and concurrent startups are safe.
+1. Attempt to create the serial whitelist file using `O_CREAT | O_EXCL` (atomic create-if-absent). If created, write all top-level `serial_number` fields from the existing inventory file (one per line, skipping malformed JSONL lines with a warning; module serials are not included). If the inventory file also does not exist, leave the whitelist empty. If the file already exists (`EEXIST`), skip seeding. This ensures that if the whitelist is lost or recreated, all previously inventoried devices are immediately marked as known to aycallhome, and concurrent startups are safe.
 
 **Loop:**
 1. **Poll** the unknown devices list from `unknown_url` via ayurl. The response is a JSON array of `aycallhome::Device` objects (as written by `aycallhome::save_devices`).
@@ -157,9 +157,9 @@ The async `run()` function executes the following:
       - **Stack members** from `show version`: Parse the switch table at the bottom of `show version` output (columns: Switch, Ports, Model, Serial No., MAC address, Hw Ver., Sw Ver.). If the table has more than one row, this is a stack — each row yields a separate `DeviceMetadata` with the member's serial, MAC (normalized), and model. If any stack member is missing a MAC in the switch table, log a warning and skip that member. If the table has one row or is absent, treat as a standalone device using the primary serial and base MAC.
       - **Inventory** from `show inventory`: Use `aycfggen::parse_show_inventory` which returns `Vec<InventoryItem>` with `name`, `pid`, `serial`, and `slot` fields. If `show inventory` yields no parseable entries, log an error (including the device serial and raw output) and skip the device.
         - **Standalone devices**: The first inventory item is the chassis (its PID becomes `sku`), regardless of its `slot` value. All remaining items are modules.
-        - **Stacks**: Inventory items are matched to `DeviceMetadata` entries by serial number (joining the inventory item's `serial` against the switch table member's serial). Items with a `slot` value that match a stack member provide the `sku` for that member. Items without a matching stack member serial are modules — assigned to the stack member whose slotted inventory item most recently preceded them.
+        - **Stacks**: Inventory items are matched to `DeviceMetadata` entries by serial number (joining the inventory item's `serial` against the switch table member's serial). Items whose serial matches a stack member provide the `sku` for that member. If a stack member has no matching inventory item, fall back to the Model column from the switch table as `sku` and log a warning. Items without a matching stack member serial are modules — assigned to the most recent preceding chassis item's stack member (or the first stack member if no chassis item has been seen yet).
         - Module MACs: `show inventory` does not include MAC addresses, so `mac_address` is always `None` for now.
-      - **Platform**: Use the `Model number` field from `aycfggen::parse_show_version` as-is (e.g., `WS-C3560-24TS`, `C9300-48P`). This is an advisory/experimental field — platform family normalization may be refined in a future iteration. Note: `sku` (from `show inventory`) and `platform` (from `show version`) can legitimately differ on some platforms.
+      - **Platform**: For standalone devices, use the `Model number` field from `aycfggen::parse_show_version`. For stack members, use the Model column from the switch table row for that member (allows mixed-model stacks). If the value is empty, set `platform` to `None`. This is an advisory/experimental field — platform family normalization may be refined in a future iteration. Note: `sku` (from `show inventory`) and `platform` (from `show version` / switch table) can legitimately differ on some platforms.
       - Radio MAC addresses: leave empty for now.
    f. **Ensure registered** — for each `DeviceMetadata` in the returned Vec:
       First, check the `AssetCache` for the serial (`lookup_by_serial`). If found, use the cached record and skip to step 2g for this member. Otherwise, call `ensure_registered` which, under advisory flock (with a 10-second timeout — if the flock cannot be acquired, log a warning and skip the device) on the inventory file descriptor itself (no separate lock file):
@@ -227,6 +227,8 @@ pub fn ensure_registered(
 /// Reads the file first to check for duplicates, then appends via O_APPEND if needed.
 /// No flock needed — for serials that ayciam appends, ayciam is the sole appender.
 /// Other serial numbers in the file may be owned by other inventory tools.
+/// TOCTOU race with concurrent non-ayciam writers is accepted — duplicate
+/// lines are tolerable (consumers parse into a set).
 pub fn register_serial(serial_file: &Path, serial: &str) -> Result<()>;
 
 /// Seed the whitelist file with all serial numbers from the inventory.
@@ -241,7 +243,7 @@ pub fn normalize_mac(mac: &str) -> String;
 /// Input MACs are normalized before searching.
 /// Returns cloned AssetRecord values.
 impl AssetCache {
-    pub fn new(inventory_path: PathBuf) -> Self;
+    pub fn new(inventory_path: PathBuf) -> Result<Self>;
     pub fn invalidate(&self);
     pub fn lookup_by_asset_tag(&self, tag: &str) -> Vec<AssetRecord>;
     pub fn lookup_by_mac(&self, mac: &str) -> Vec<AssetRecord>;
